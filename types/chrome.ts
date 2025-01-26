@@ -1,6 +1,5 @@
 type SessionStorage = Partial<{
   windowId: number;
-  balls: string[];
 }>;
 
 declare namespace chrome.storage {

@@ -1,14 +1,35 @@
 const std = @import("std");
-const zap = @import("zap");
+
+const messaging = @import("./messaging.zig");
 
 pub const Post = struct {
-    display_name: []const u8,
-    handle: []const u8,
-    text_content: []const u8,
-    pfp: []const u8,
+    id: ?[]const u8 = null,
+    username: ?[]const u8 = null,
+    handle: ?[]const u8 = null,
+    pfp: ?[]const u8 = null,
+    verified: ?[]const u8 = null,
+    date: ?[]const u8 = null,
+    text: ?[]const u8 = null,
+    hasMore: ?[]const u8 = null,
+    replies: ?[]const u8 = null,
+    reposts: ?[]const u8 = null,
+    likes: ?[]const u8 = null,
+    views: ?[]const u8 = null,
 };
 
-pub fn home(r: zap.Request) void {
-    if (r.methodAsEnum() != .GET) return;
-    std.debug.print("/home");
+pub fn posts(sender: *Sender, results: *ResultMap) !InboundMessage {
+    std.debug.print("/posts", .{});
+    const message = OutboundMessage.create("getPosts");
+    try sender.send(message);
+    const message_id = message.id;
+    while (true) {
+        if (results.get(message_id)) |result| {
+            return result;
+        }
+    }
 }
+
+const OutboundMessage = messaging.OutboundMessage;
+const Sender = messaging.Sender;
+const InboundMessage = messaging.InboundMessage;
+const ResultMap = messaging.ResultMap;

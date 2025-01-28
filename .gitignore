@@ -25,6 +25,10 @@ web-ext.config.ts
 *.sln
 *.sw?
 
+# zig
+server/.zig-cache/
+server/zig-out
+
 # Browser profile
 chrome-profile/*
 !chrome-profile/NativeMessagingHosts/

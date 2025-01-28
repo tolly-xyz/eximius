@@ -24,7 +24,7 @@ fn handler(r: zap.Request) void {
     if (!std.mem.startsWith(u8, r.path.?, "/posts/")) return;
 
     const data = xitter.posts(ctx.sender, ctx.results) catch |err| {
-        return std.debug.print("{}", .{err});
+        return std.debug.print("POSTS ERROR: {}\n", .{err});
     };
     var buf: [100]u8 = undefined;
     var json_to_send: []const u8 = undefined;
@@ -59,15 +59,7 @@ pub fn runServer(results: ResultMap) !void {
     });
     try listener.listen();
 
-    std.debug.print(
-        \\ Listening on 0.0.0.0:42069
-        \\ 
-        \\ Check out:
-        \\ http://localhost:42069/user/1   # -- first user
-        \\ http://localhost:42069/user/2   # -- second user
-        \\ http://localhost:42069/user/3   # -- non-existing user
-        \\
-    , .{});
+    std.debug.print("Listening on http://localhost:42069\n", .{});
 
     // start worker threads
     zap.start(.{

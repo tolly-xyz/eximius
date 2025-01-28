@@ -1,4 +1,5 @@
 export default defineBackground(() => {
+  const resultMap: Map<number, any> = new Map();
   async function activate(): Promise<boolean> {
     const { windowId } = await chrome.storage.session.get("windowId");
     const window: chrome.windows.Window =
@@ -33,25 +34,43 @@ export default defineBackground(() => {
     return true;
   }
 
-  browser.runtime
-    .connectNative("xyz.tolly.xeet")
-    .onMessage.addListener((message, nativePort) => {
-      browser.storage.session
-        .get("windowId")
-        .then(({ windowId }) => browser.tabs.query({ windowId }))
-        .then(([tab]) => browser.tabs.sendMessage(tab.id!, message))
-        .then((response) => nativePort.postMessage(response));
-    });
+  const Actions = "getPosts";
 
-  browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    console.log("Message Action:", message.action);
-    switch (message.action) {
-      case "activate":
-        activate()
-          .then((success) => sendResponse({ success }))
-          .catch((err) => sendResponse({ success: false, reason: err }));
-        break;
-    }
-    return true;
+  const nativePort = browser.runtime.connectNative("xyz.tolly.xeet");
+  nativePort.onMessage.addListener(
+    (message: { action: typeof Actions }, _port) => {
+      console.log("NATIVE", message);
+
+      let path: string;
+      switch (message.action) {
+        case "getPosts":
+          path = "home/";
+          break;
+      }
+      const url = `https://x.com/${path}`;
+      browser.storage.session
+        .get<SessionStorage>("windowId")
+        .then(({ windowId }) => browser.tabs.create({ windowId, url }))
+        .then((tab) =>
+          browser.scripting
+            .executeScript({
+              files: ["content-scripts/posts.js"],
+              target: { tabId: tab.id! },
+            })
+            .then((result) => {
+              console.log("SCRIPT RESULT", result);
+              return tab;
+            }),
+        )
+        .then((tab) => chrome.tabs.sendMessage(tab.id!, message))
+        .then(() => console.log("MESSAGE SENT"));
+    },
+  );
+
+  chrome.runtime.onMessage.addListener((message, sender, _sendResponse) => {
+    console.log("CONTENT", message);
+    if (!sender.tab) return;
+    nativePort.postMessage(message);
+    chrome.tabs.remove(sender.tab.id!);
   });
 });

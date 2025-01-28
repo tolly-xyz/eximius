@@ -1,7 +1,7 @@
 {
   "name": "xyz.tolly.xeet",
   "description": "web client for xeet.nvim",
-  "path": "/home/tolly/projects/xeet/server/zig-out/bin/native",
+  "path": "/home/tolly/projects/xeet/server/zig-out/bin/xeet_server",
   "type": "stdio",
   "allowed_origins": ["chrome-extension://iifbbemnpfdgmmlckgpcbhhoamokdgmi/"]
 }

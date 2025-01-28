@@ -22,8 +22,9 @@ pub fn main() !void {
         defer parsed.deinit();
 
         const message = parsed.value;
-        std.debug.print("{}", .{message});
-        try results.put(message);
+        std.debug.print("INCOMING MESSAGE: {}\n", .{message});
+        var result = results.get(message.id).?;
+        result.update(message);
     }
 }
 

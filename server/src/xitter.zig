@@ -18,18 +18,17 @@ pub const Post = struct {
 };
 
 pub fn posts(sender: *Sender, results: *ResultMap) !InboundMessage {
-    std.debug.print("/posts", .{});
+    std.debug.print("/posts\n", .{});
     const message = OutboundMessage.create("getPosts");
+    var result = Result{};
+    try results.put(message.id, &result);
     try sender.send(message);
-    const message_id = message.id;
-    while (true) {
-        if (results.get(message_id)) |result| {
-            return result;
-        }
-    }
+    result.wait();
+    return result.message;
 }
 
 const OutboundMessage = messaging.OutboundMessage;
 const Sender = messaging.Sender;
 const InboundMessage = messaging.InboundMessage;
 const ResultMap = messaging.ResultMap;
+const Result = messaging.Result;

@@ -39,52 +39,34 @@ pub const Sender = struct {
 };
 
 pub const InboundMessage = struct {
-    data: []const u8,
     id: usize,
+    data: []const u8,
 };
 
-// pub fn MessageQueue(comptime T: type) type {
-//     return struct {
-//         fifo: std.fifo.LinearFifo(T, .Dynamic),
-//         mutex: std.Thread.Mutex,
-//
-//         pub const Self = @This();
-//
-//         pub fn init(allocator: std.mem.Allocator) Self {
-//             // TODO: can we use MemoryPool as the allocator here?
-//             return Self{
-//                 .fifo = std.fifo.LinearFifo(T, .Dynamic).init(allocator),
-//                 .mutex = std.Thread.Mutex{},
-//             };
-//         }
-//
-//         pub fn deinit(self: Self) void {
-//             self.fifo.deinit();
-//         }
-//
-//         pub fn add(self: Self, item: T) !void {
-//             self.mutex.lock();
-//             defer self.mutex.unlock();
-//             return self.fifo.writeItem(item);
-//         }
-//
-//         pub fn remove(self: Self) ?T {
-//             self.mutex.lock();
-//             defer self.mutex.unlock();
-//             return self.fifo.readItem();
-//         }
-//     };
-// }
-//
+pub const Result = struct {
+    ready: std.Thread.ResetEvent = .{},
+    message: InboundMessage = undefined,
+
+    pub const Self = @This();
+    pub fn update(self: *Self, message: InboundMessage) void {
+        self.message = message;
+        self.ready.set();
+    }
+    pub fn wait(self: *Self) void {
+        std.debug.print("waiting...\n", .{});
+        self.ready.wait();
+    }
+};
+
 pub const ResultMap = struct {
-    map: std.AutoHashMap(usize, InboundMessage),
+    map: std.AutoHashMap(usize, *Result),
     mutex: std.Thread.Mutex = .{},
 
     pub const Self = @This();
 
-    pub fn init(allocator: std.mem.Allocator) Self {
+    pub fn init(allocator: Allocator) Self {
         return .{
-            .map = std.AutoHashMap(usize, InboundMessage).init(allocator),
+            .map = std.AutoHashMap(usize, *Result).init(allocator),
             .mutex = std.Thread.Mutex{},
         };
     }
@@ -93,13 +75,13 @@ pub const ResultMap = struct {
         self.map.deinit();
     }
 
-    pub fn put(self: *Self, message: InboundMessage) std.mem.Allocator.Error!void {
+    pub fn put(self: *Self, key: usize, result: *Result) Allocator.Error!void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        try self.map.put(message.id, message);
+        try self.map.put(key, result);
     }
 
-    pub fn get(self: *Self, key: usize) ?InboundMessage {
+    pub fn get(self: *Self, key: usize) ?*Result {
         self.mutex.lock();
         defer self.mutex.unlock();
         return self.map.get(key);
@@ -142,18 +124,6 @@ pub const Receiver = struct {
         return try std.json.parseFromSlice(InboundMessage, self.allocator, message, .{});
     }
 };
-
-pub fn getMessage(allocator: std.mem.Allocator, reader: Reader) !std.json.Parsed(InboundMessage) {
-    var length_bytes: [4]u8 = undefined;
-    _ = try reader.readNoEof(&length_bytes);
-    const length = std.mem.bytesToValue(u32, &length_bytes);
-
-    const message = try allocator.alloc(u8, length);
-    defer allocator.free(message);
-    _ = try reader.readNoEof(message);
-
-    return try std.json.parseFromSlice(InboundMessage, allocator, message, .{});
-}
 
 const Reader = std.fs.File.Reader;
 const Writer = std.fs.File.Writer;

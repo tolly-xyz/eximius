@@ -6,9 +6,14 @@ export default defineConfig({
   modules: ["@wxt-dev/module-solid"],
   manifest: {
     permissions: ["nativeMessaging", "scripting", "storage"],
-    host_permissions: ["https://x.com/compose/post"],
+    host_permissions: ["https://x.com/*"],
   },
   runner: {
     chromiumArgs: ["--user-data-dir=./chrome-profile"],
+    chromiumPref: {
+      extensions: {
+        pinned_extensions: ["iifbbemnpfdgmmlckgpcbhhoamokdgmi"],
+      },
+    },
   },
 });

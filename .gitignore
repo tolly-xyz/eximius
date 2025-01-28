@@ -26,8 +26,8 @@ web-ext.config.ts
 *.sw?
 
 # zig
-server/.zig-cache/
 server/zig-out
+server/.zig-cache
 
 # Browser profile
 chrome-profile/*

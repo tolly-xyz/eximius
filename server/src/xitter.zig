@@ -22,6 +22,7 @@ pub fn posts(sender: *Sender, results: *ResultMap) !InboundMessage {
     const message = OutboundMessage.create("getPosts");
     var result = Result{};
     try results.put(message.id, &result);
+    std.debug.print("DID IT STORE???? {}\n", .{results.get(message.id).?});
     try sender.send(message);
     result.wait();
     return result.message;

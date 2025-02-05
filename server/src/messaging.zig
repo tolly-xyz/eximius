@@ -40,7 +40,7 @@ pub const Sender = struct {
 
 pub const InboundMessage = struct {
     id: usize,
-    data: []const u8,
+    data: []std.json.Value,
 };
 
 pub const Result = struct {
@@ -48,10 +48,13 @@ pub const Result = struct {
     message: InboundMessage = undefined,
 
     pub const Self = @This();
+
     pub fn update(self: *Self, message: InboundMessage) void {
         self.message = message;
+        std.debug.print("{}", .{message});
         self.ready.set();
     }
+
     pub fn wait(self: *Self) void {
         std.debug.print("waiting...\n", .{});
         self.ready.wait();
@@ -106,20 +109,25 @@ pub const Receiver = struct {
 
     const Self = @This();
 
-    pub fn init(allocator: Allocator) Self {
+    pub fn create(allocator: Allocator) Self {
         return Self{
             .allocator = allocator,
         };
     }
 
     pub fn receive(self: Self) !std.json.Parsed(InboundMessage) {
+        std.debug.print("RECEIVING\n", .{});
         var length_bytes: [4]u8 = undefined;
         _ = try self.reader.readNoEof(&length_bytes);
-        const length = std.mem.bytesToValue(u32, &length_bytes);
+        const length = std.mem.readPackedIntNative(u32, &length_bytes, 0);
+
+        std.debug.print("MESSAGE LENGTH: {}\n", .{length});
 
         const message = try self.allocator.alloc(u8, length);
         defer self.allocator.free(message);
         _ = try self.reader.readNoEof(message);
+
+        std.debug.print("{s}\n", .{message});
 
         return try std.json.parseFromSlice(InboundMessage, self.allocator, message, .{});
     }

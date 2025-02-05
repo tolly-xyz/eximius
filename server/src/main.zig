@@ -9,22 +9,28 @@ pub fn main() !void {
     const allocator = gpa.allocator();
     defer _ = gpa.deinit();
 
-    const receiver = Receiver.init(allocator);
+    const receiver = Receiver.create(allocator);
 
     var results = ResultMap.init(allocator);
     defer results.deinit();
 
-    const server_thread = try std.Thread.spawn(.{}, server.runServer, .{results});
+    const server_thread = try std.Thread.spawn(.{}, server.runServer, .{&results});
     server_thread.detach();
 
     while (true) {
-        const parsed = try receiver.receive();
-        defer parsed.deinit();
+        // const parsed = receiver.receive() catch |err| {
+        //     std.debug.print("{}", .{err});
+        //     continue;
+        // };
+        {
+            const parsed = try receiver.receive();
+            defer parsed.deinit();
 
-        const message = parsed.value;
-        std.debug.print("INCOMING MESSAGE: {}\n", .{message});
-        var result = results.get(message.id).?;
-        result.update(message);
+            const message = parsed.value;
+            std.debug.print("INCOMING MESSAGE: {}\n", .{message});
+            var result = results.get(message.id).?;
+            result.update(message);
+        }
     }
 }
 

@@ -45,16 +45,15 @@ fn on_request(sender: *Sender, results: *ResultMap) *const fn (zap.Request) void
     return handler;
 }
 
-pub fn runServer(results: ResultMap) !void {
+pub fn runServer(results: *ResultMap) !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     const allocator = gpa.allocator();
     defer _ = gpa.deinit();
     var sender = Sender.init(allocator);
-    var r = results;
 
     var listener = zap.HttpListener.init(.{
         .port = 42069,
-        .on_request = on_request(&sender, &r),
+        .on_request = on_request(&sender, results),
         .log = false,
     });
     try listener.listen();

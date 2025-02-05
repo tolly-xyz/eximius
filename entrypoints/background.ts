@@ -1,47 +1,46 @@
 export default defineBackground(() => {
-  const resultMap: Map<string, any> = new Map();
-  const Actions = "getPosts";
+  chrome.runtime.onStartup.addListener(() => {
+    const resultMap: Map<string, any> = new Map();
+    const Actions = "getPosts";
 
-  const nativePort = browser.runtime.connectNative("xyz.tolly.xeet");
-  nativePort.onMessage.addListener(
-    (message: { action: typeof Actions }, _port) => {
-      console.log("NATIVE", message);
+    const nativePort = browser.runtime.connectNative("xyz.tolly.xeet");
+    nativePort.onMessage.addListener(
+      (message: { action: typeof Actions }, _port) => {
+        console.log("NATIVE", message);
 
-      let path: string;
-      switch (message.action) {
-        case "getPosts":
-          path = "home/";
-          break;
+        let path: string;
+        switch (message.action) {
+          case "getPosts":
+            path = "home/";
+            break;
+        }
+        const url = `https://x.com/${path}`;
+        browser.windows
+          .getCurrent()
+          .then((window) => browser.tabs.create({ windowId: window.id, url }))
+          .then((tab) =>
+            browser.scripting
+              .executeScript({
+                files: ["content-scripts/posts.js"],
+                target: { tabId: tab.id! },
+                injectImmediately: true,
+              })
+              .then((_result) => tab),
+          )
+          .then((tab) => chrome.tabs.sendMessage(tab.id!, message))
+          .then(() => console.log("MESSAGE SENT"));
+      },
+    );
+
+    chrome.runtime.onMessage.addListener((message, sender, _sendResponse) => {
+      console.log("CONTENT", JSON.stringify(message).length, message);
+      if (!sender.tab) {
+        nativePort.postMessage({ foo: "BAR" });
+        return;
       }
-      const url = `https://x.com/${path}`;
-      browser.windows
-        .getCurrent()
-        .then((window) => browser.tabs.create({ windowId: window.id, url }))
-        .then((tab) =>
-          browser.scripting
-            .executeScript({
-              files: ["content-scripts/posts.js"],
-              target: { tabId: tab.id! },
-              injectImmediately: true,
-            })
-            .then((result) => {
-              console.log("SCRIPT RESULT", result);
-              return tab;
-            }),
-        )
-        .then((tab) => chrome.tabs.sendMessage(tab.id!, message))
-        .then(() => console.log("MESSAGE SENT"));
-    },
-  );
-
-  chrome.runtime.onMessage.addListener((message, sender, _sendResponse) => {
-    console.log("CONTENT", JSON.stringify(message).length, message);
-    if (!sender.tab) {
-      nativePort.postMessage({ foo: "BAR" });
-      return;
-    }
-    chrome.tabs.remove(sender.tab.id!);
-    resultMap.set(message.id, message.data);
-    nativePort.postMessage(message);
+      chrome.tabs.remove(sender.tab.id!);
+      resultMap.set(message.id, message.data);
+      nativePort.postMessage(message);
+    });
   });
 });

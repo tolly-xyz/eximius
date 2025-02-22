@@ -9,31 +9,20 @@ pub fn main() !void {
     const allocator = gpa.allocator();
     defer _ = gpa.deinit();
 
-    const receiver = Receiver.create(allocator);
+    var post_office = PostOffice.init(allocator);
 
-    var results = ResultMap.init(allocator);
-    defer results.deinit();
-
-    const server_thread = try std.Thread.spawn(.{}, server.runServer, .{&results});
+    const server_thread = try std.Thread.spawn(
+        .{},
+        server.runServer,
+        .{&post_office},
+    );
     server_thread.detach();
 
     while (true) {
-        // const parsed = receiver.receive() catch |err| {
-        //     std.debug.print("{}", .{err});
-        //     continue;
-        // };
-        {
-            const parsed = try receiver.receive();
-            defer parsed.deinit();
-
-            const message = parsed.value;
-            std.debug.print("INCOMING MESSAGE: {}\n", .{message});
-            var result = results.get(message.id).?;
-            result.update(message);
-        }
+        try post_office.receive();
     }
 }
 
+const InboundMessage = messaging.InboundMessage;
 const Sender = messaging.Sender;
-const Receiver = messaging.Receiver;
-const ResultMap = messaging.ResultMap;
+const PostOffice = messaging.PostOffice;

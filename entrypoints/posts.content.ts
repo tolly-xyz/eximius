@@ -16,7 +16,10 @@ export default defineContentScript({
         if (posts.length < 5) {
           console.log("waiting");
         } else {
-          chrome.runtime.sendMessage({ id: message.id, data: posts });
+          chrome.runtime.sendMessage({
+            id: message.id,
+            data: JSON.stringify(posts),
+          });
         }
       }, 500);
     });

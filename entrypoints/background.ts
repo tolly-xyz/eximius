@@ -1,5 +1,7 @@
 export default defineBackground(() => {
+  console.log("HEY");
   chrome.runtime.onStartup.addListener(() => {
+    console.log("ON STARTUP");
     const resultMap: Map<string, any> = new Map();
     const Actions = "getPosts";
 

@@ -6,8 +6,7 @@ const messaging = @import("./messaging.zig");
 const xitter = @import("./xitter.zig");
 
 const HandlerContext = struct {
-    sender: *Sender,
-    results: *ResultMap,
+    post_office: *PostOffice,
 };
 
 var ctx: HandlerContext = undefined;
@@ -23,37 +22,22 @@ fn handler(r: zap.Request) void {
     }
     if (!std.mem.startsWith(u8, r.path.?, "/posts/")) return;
 
-    const data = xitter.posts(ctx.sender, ctx.results) catch |err| {
+    xitter.posts(r, ctx.post_office) catch |err| {
         return std.debug.print("POSTS ERROR: {}\n", .{err});
     };
-    var buf: [100]u8 = undefined;
-    var json_to_send: []const u8 = undefined;
-    if (zap.stringifyBuf(&buf, data, .{})) |json| {
-        json_to_send = json;
-    } else {
-        json_to_send = "null";
-    }
-    std.debug.print("<< json: {s}\n", .{json_to_send});
-    r.sendJson(json_to_send) catch return;
 }
 
-fn on_request(sender: *Sender, results: *ResultMap) *const fn (zap.Request) void {
+fn on_request(post_office: *PostOffice) *const fn (zap.Request) void {
     ctx = HandlerContext{
-        .sender = sender,
-        .results = results,
+        .post_office = post_office,
     };
     return handler;
 }
 
-pub fn runServer(results: *ResultMap) !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
-    var sender = Sender.init(allocator);
-
+pub fn runServer(post_office: *PostOffice) !void {
     var listener = zap.HttpListener.init(.{
         .port = 42069,
-        .on_request = on_request(&sender, results),
+        .on_request = on_request(post_office),
         .log = false,
     });
     try listener.listen();
@@ -68,5 +52,4 @@ pub fn runServer(results: *ResultMap) !void {
 }
 
 const Sender = messaging.Sender;
-const Receiver = messaging.Receiver;
-const ResultMap = messaging.ResultMap;
+const PostOffice = messaging.PostOffice;

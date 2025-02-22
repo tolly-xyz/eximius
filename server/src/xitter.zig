@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const zap = @import("zap");
+
 const messaging = @import("./messaging.zig");
 
 pub const Post = struct {
@@ -17,19 +19,23 @@ pub const Post = struct {
     views: ?[]const u8 = null,
 };
 
-pub fn posts(sender: *Sender, results: *ResultMap) !InboundMessage {
+pub fn posts(r: zap.Request, post_office: *PostOffice) !void {
     std.debug.print("/posts\n", .{});
-    const message = OutboundMessage.create("getPosts");
-    var result = Result{};
-    try results.put(message.id, &result);
-    std.debug.print("DID IT STORE???? {}\n", .{results.get(message.id).?});
-    try sender.send(message);
+    const receipt = try post_office.send("getPosts");
+    const id = receipt.id;
+    var result = receipt.result;
+    defer post_office.remove(id, result);
+
     result.wait();
-    return result.message;
+
+    const data = result.data;
+
+    std.debug.print("<< data: {d}\n", .{data.len});
+    r.sendJson(data) catch return;
 }
 
 const OutboundMessage = messaging.OutboundMessage;
 const Sender = messaging.Sender;
 const InboundMessage = messaging.InboundMessage;
-const ResultMap = messaging.ResultMap;
+const PostOffice = messaging.PostOffice;
 const Result = messaging.Result;

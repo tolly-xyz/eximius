@@ -1,6 +1,6 @@
 export default defineBackground(() => {
-  console.log("HEY");
-  chrome.runtime.onStartup.addListener(() => {
+  // using --load-extension triggers onInstalled instead of onStartup
+  chrome.runtime.onInstalled.addListener(() => {
     console.log("ON STARTUP");
     const resultMap: Map<string, any> = new Map();
     const Actions = "getPosts";

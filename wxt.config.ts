@@ -2,6 +2,7 @@ import { defineConfig } from "wxt";
 
 // See https://wxt.dev/api/config.html
 export default defineConfig({
+  srcDir: "./Anelosimus",
   extensionApi: "chrome",
   modules: ["@wxt-dev/module-solid"],
   manifest: {
@@ -13,6 +14,9 @@ export default defineConfig({
     chromiumPref: {
       extensions: {
         pinned_extensions: ["iifbbemnpfdgmmlckgpcbhhoamokdgmi"],
+      },
+      profile: {
+        ephemeral_mode: true,
       },
     },
   },

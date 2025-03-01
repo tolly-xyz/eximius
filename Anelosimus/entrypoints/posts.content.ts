@@ -5,17 +5,17 @@ export default defineContentScript({
   registration: "runtime",
   main(_ctx) {
     console.log("STARTING");
-    console.log(document.querySelector<HTMLElement>(POSTS_CONTAINER_SELECTOR));
     const postIds = new Set();
     const posts: Post[] = [];
 
     browser.runtime.onMessage.addListener((message, _sender, _sendResponse) => {
       console.log("MESSAGE RECEIVED:", message);
       waitForPosts().then((posts) => observePosts(posts));
-      setInterval(() => {
+      const interval = setInterval(() => {
         if (posts.length < 5) {
           console.log("waiting");
         } else {
+          clearInterval(interval);
           chrome.runtime.sendMessage({
             id: message.id,
             data: JSON.stringify(posts),
@@ -60,12 +60,15 @@ export default defineContentScript({
 
     const postObserver = new MutationObserver((mutations) => {
       mutations.forEach((mutation) => {
+        console.debug("MUTATION", mutation.addedNodes);
         if (
           mutation.addedNodes.length &&
           mutation.target.parentElement?.matches(POSTS_CONTAINER_SELECTOR)
         ) {
+          console.debug("MUTATION", mutation.addedNodes);
           mutation.addedNodes.forEach((node) => {
             if (!isPostDiv(node)) return;
+            console.debug("found post div", node);
             const article = node.querySelector("article");
             const postId = article
               ?.querySelector<HTMLAnchorElement>("a[href*=status]")
@@ -82,7 +85,7 @@ export default defineContentScript({
     });
 
     function observePosts(posts: HTMLElement) {
-      postObserver.observe(posts, {
+      postObserver.observe(posts.parentNode!, {
         childList: true,
         subtree: true,
       });
@@ -112,6 +115,7 @@ function isAd(div: HTMLDivElement): boolean {
 }
 
 async function parsePost(article: HTMLElement, postId?: string): Promise<Post> {
+  console.debug("parsing post", article);
   const { promise, resolve } = Promise.withResolvers<string>();
   const pfpAnchor = article.querySelector<HTMLAnchorElement>(
     "div[data-testid^='UserAvatar-Container-'] a",

@@ -42,7 +42,6 @@ pub const Sender = struct {
     }
 };
 
-// TODO: Can this be replaced with std.io.StreamSource?
 pub const Result = struct {
     ready: std.Thread.ResetEvent = .{},
     data: []u8 = &[_]u8{},

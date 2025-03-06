@@ -6,7 +6,7 @@ export default defineConfig({
   extensionApi: "chrome",
   modules: ["@wxt-dev/module-solid"],
   manifest: {
-    permissions: ["nativeMessaging", "scripting", "storage"],
+    permissions: ["nativeMessaging", "scripting"],
     host_permissions: ["https://x.com/*"],
   },
   runner: {
@@ -14,9 +14,6 @@ export default defineConfig({
     chromiumPref: {
       extensions: {
         pinned_extensions: ["iifbbemnpfdgmmlckgpcbhhoamokdgmi"],
-      },
-      profile: {
-        ephemeral_mode: true,
       },
     },
   },

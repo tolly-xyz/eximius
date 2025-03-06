@@ -1,9 +1,20 @@
-//const TIMELINE_SELECTOR = "[aria-label='Home timeline']";
+const LIKES_SELECTOR = "button[data-testid=like]";
+const NAME_DIV_SELECTOR = "div[data-testid='User-Name']";
+const PFP_ANCHOR_SELECTOR = "div[data-testid^='UserAvatar-Container-'] a";
+const POST_ID_SELECTOR = "a[href*=status]";
 const POSTS_CONTAINER_SELECTOR = "[aria-label^='Timeline:']";
+const REPLIES_SELECTOR = "button[data-testid=reply]";
+const REPOSTS_SELECTOR = "button[data-testid=retweet]";
+const TEXT_DIV_SELECTOR = "div[data-testid='tweetText']";
+const VERIFIED_SELECTOR = "svg[aria-label='Verified account']";
+const VIEWS_SELECTOR = "a[href$=analytics]";
+
 export default defineContentScript({
   matches: ["https://x.com/*"],
   registration: "runtime",
-  main(_ctx) {
+  runAt: "document_idle",
+  world: "ISOLATED",
+  main(ctx) {
     console.log("STARTING");
     const postIds = new Set();
     const posts: Post[] = [];
@@ -11,7 +22,7 @@ export default defineContentScript({
     browser.runtime.onMessage.addListener((message, _sender, _sendResponse) => {
       console.log("MESSAGE RECEIVED:", message);
       waitForPosts().then((posts) => observePosts(posts));
-      const interval = setInterval(() => {
+      const interval = ctx.setInterval(() => {
         if (posts.length < 5) {
           console.log("waiting");
         } else {
@@ -71,7 +82,7 @@ export default defineContentScript({
             console.debug("found post div", node);
             const article = node.querySelector("article");
             const postId = article
-              ?.querySelector<HTMLAnchorElement>("a[href*=status]")
+              ?.querySelector<HTMLAnchorElement>(POST_ID_SELECTOR)
               ?.href.split("/")
               .pop();
             if (!postId || postIds.has(postId)) return;
@@ -91,108 +102,114 @@ export default defineContentScript({
       });
     }
 
+    ctx.onInvalidated(() => {
+      postObserver.takeRecords();
+      postObserver.disconnect();
+    });
+
+    function isPostDiv(node: Node): node is HTMLDivElement {
+      return (
+        node instanceof HTMLDivElement &&
+        node.dataset.testid === "cellInnerDiv" &&
+        node.childElementCount === 2 &&
+        !isAd(node)
+      );
+    }
+
+    function isAd(div: HTMLDivElement): boolean {
+      return document.evaluate(
+        ".//span[text()='Ad']",
+        div,
+        null,
+        XPathResult.BOOLEAN_TYPE,
+        null,
+      ).booleanValue;
+    }
+
+    async function parsePost(
+      article: HTMLElement,
+      postId?: string,
+    ): Promise<Post> {
+      console.debug("parsing post", article);
+      const pfpAnchor =
+        article.querySelector<HTMLAnchorElement>(PFP_ANCHOR_SELECTOR)!;
+      const pfpPromise = waitForPfp(pfpAnchor);
+      const id =
+        postId ||
+        article
+          ?.querySelector<HTMLAnchorElement>(POST_ID_SELECTOR)
+          ?.href.split("/")
+          .pop() ||
+        "";
+      const nameDiv = article.querySelector<HTMLDivElement>(NAME_DIV_SELECTOR);
+      const username = nameDiv?.firstElementChild?.textContent || "";
+      const [handle, date] = nameDiv?.lastElementChild?.textContent?.split(
+        "·",
+      ) || ["", ""];
+      const verified = Boolean(nameDiv?.querySelector(VERIFIED_SELECTOR));
+
+      const textDiv = article.querySelector(TEXT_DIV_SELECTOR);
+      const text = textDiv?.textContent || "";
+
+      const hasMore = Boolean(textDiv?.nextElementSibling);
+
+      const replies =
+        article.querySelector(REPLIES_SELECTOR)?.textContent || "";
+      const reposts =
+        article.querySelector(REPOSTS_SELECTOR)?.textContent || "";
+      const likes = article.querySelector(LIKES_SELECTOR)?.textContent || "";
+      const views = article.querySelector(VIEWS_SELECTOR)?.textContent || "";
+
+      return pfpPromise.then((pfp) => ({
+        id,
+        username,
+        handle,
+        pfp,
+        verified,
+        date,
+        text,
+        hasMore,
+        replies,
+        reposts,
+        likes,
+        views,
+      }));
+    }
+
+    function waitForPfp(pfpAnchor: HTMLAnchorElement): Promise<string> {
+      const { promise, resolve } = Promise.withResolvers<string>();
+      const pfpObserver = new MutationObserver((mutations) => {
+        mutations.forEach((mutation) =>
+          mutation.addedNodes.forEach((node) => {
+            if (node instanceof HTMLImageElement) {
+              pfpObserver.disconnect();
+              pfpObserver.takeRecords();
+              resolve(node.src);
+            }
+          }),
+        );
+      });
+
+      ctx.onInvalidated(() => {
+        pfpObserver.disconnect();
+        pfpObserver.takeRecords();
+      });
+
+      pfpObserver.observe(pfpAnchor, {
+        childList: true,
+        subtree: true,
+      });
+
+      // make sure img isn't missed by the observer
+      const pfp = pfpAnchor.querySelector<HTMLImageElement>("img")?.src;
+      if (pfp !== undefined) {
+        pfpObserver.disconnect();
+        pfpObserver.takeRecords();
+        resolve(pfp);
+      }
+
+      return promise;
+    }
     console.log("DONE");
   },
 });
-
-function isPostDiv(node: Node): node is HTMLDivElement {
-  return (
-    node instanceof HTMLDivElement &&
-    node.dataset.testid === "cellInnerDiv" &&
-    node.childElementCount === 2 &&
-    !isAd(node)
-  );
-}
-
-function isAd(div: HTMLDivElement): boolean {
-  return document.evaluate(
-    ".//span[text()='Ad']",
-    div,
-    null,
-    XPathResult.BOOLEAN_TYPE,
-    null,
-  ).booleanValue;
-}
-
-async function parsePost(article: HTMLElement, postId?: string): Promise<Post> {
-  console.debug("parsing post", article);
-  const { promise, resolve } = Promise.withResolvers<string>();
-  const pfpAnchor = article.querySelector<HTMLAnchorElement>(
-    "div[data-testid^='UserAvatar-Container-'] a",
-  )!;
-  waitForPfp(pfpAnchor).then((pfp) => {
-    resolve(pfp);
-  });
-  const id =
-    postId ||
-    article
-      ?.querySelector<HTMLAnchorElement>("a[href*=status]")
-      ?.href.split("/")
-      .pop() ||
-    "";
-  const nameDiv = article.querySelector<HTMLDivElement>(
-    'div[data-testid="User-Name"]',
-  );
-  const username = nameDiv?.firstElementChild?.textContent || "";
-  const [handle, date] = nameDiv?.lastElementChild?.textContent?.split("·") || [
-    "",
-    "",
-  ];
-  const verified = Boolean(
-    nameDiv?.querySelector('svg[aria-label="Verified account"]'),
-  );
-
-  const textDiv = article.querySelector("div[data-testid='tweetText']");
-  const text = textDiv?.textContent || "";
-
-  const hasMore = Boolean(textDiv?.nextElementSibling);
-
-  const replies =
-    article.querySelector("button[data-testid=reply]")?.textContent || "";
-  const reposts =
-    article.querySelector("button[data-testid=retweet]")?.textContent || "";
-  const likes =
-    article.querySelector("button[data-testid=like]")?.textContent || "";
-  const views = article.querySelector("a[href$=analytics]")?.textContent || "";
-
-  return promise.then((pfp) => ({
-    id,
-    username,
-    handle,
-    pfp,
-    verified,
-    date,
-    text,
-    hasMore,
-    replies,
-    reposts,
-    likes,
-    views,
-  }));
-}
-
-function waitForPfp(pfpAnchor: HTMLAnchorElement): Promise<string> {
-  return new Promise((resolve) => {
-    const pfpObserver = new MutationObserver((mutations) => {
-      mutations.forEach((mutation) => {
-        mutation.addedNodes.forEach((node) => {
-          if (node instanceof HTMLImageElement) {
-            pfpObserver.disconnect();
-            pfpObserver.takeRecords();
-            return resolve(node.src);
-          }
-        });
-      });
-    });
-    pfpObserver.observe(pfpAnchor, {
-      childList: true,
-      subtree: true,
-    });
-
-    // make sure img isn't missed by the observer
-    const pfp = pfpAnchor.querySelector<HTMLImageElement>("img")?.src;
-    if (pfp !== undefined) {
-      return resolve(pfp);
-    }
-  });
-}

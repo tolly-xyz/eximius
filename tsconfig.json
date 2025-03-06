@@ -1,6 +1,7 @@
 {
   "extends": "./.wxt/tsconfig.json",
   "compilerOptions": {
+    "isolatedModules": true,
     "jsx": "preserve",
     "jsxImportSource": "solid-js"
   }

@@ -1,15 +1,11 @@
-type SessionStorage = Partial<{
-  windowId: number;
-}>;
+interface NativePort extends chrome.runtime.Port {
+  onMessage: chrome.events.Event<
+    (message: InboundMessage, port: NativePort) => void
+  >;
 
-declare namespace chrome.storage {
-  export interface StorageArea {
-    get(
-      keys?:
-        | keyof SessionStorage
-        | Array<keyof SessionStorage>
-        | Partial<SessionStorage>
-        | null,
-    ): Promise<Partial<SessionStorage>>;
-  }
+  postMessage: (message: OutboundMessage) => void;
+}
+
+declare namespace chrome.runtime {
+  export function connectNative(application: string): NativePort;
 }

@@ -1,31 +1,26 @@
-import { createSignal } from "solid-js";
-import "./App.css";
+import { createSignal, onCleanup, Show } from "solid-js";
+import type { Status } from "../background";
 
-function App() {
-  const [error, setError] = createSignal(null);
-  function activate() {
-    browser.runtime
-      .sendMessage({ action: "activate" })
-      .then((response) => {
-        if (!response.success) {
-          setError(response.reason);
-        }
-      })
-      .catch((err) => setError(err));
-  }
+export default function App() {
+  const [status, setStatus] = createSignal<Status>({});
+  const refresh = (retry = false) =>
+    chrome.runtime.sendMessage({ op: "status", retry }).then(setStatus);
+  refresh();
+  const timer = setInterval(refresh, 1000);
+  onCleanup(() => clearInterval(timer));
 
   return (
-    <>
-      <button
-        onClick={() => {
-          activate();
-        }}
-      >
-        Activate
-      </button>
-      {error() ? null : <p>{error()}</p>}
-    </>
+    <Show
+      when={status().port}
+      fallback={
+        <>
+          <p>Not connected</p>
+          <p class="detail">{status().error}</p>
+          <button onClick={() => refresh(true)}>Retry</button>
+        </>
+      }
+    >
+      <p>Listening on 127.0.0.1:{status().port}</p>
+    </Show>
   );
 }
-
-export default App;

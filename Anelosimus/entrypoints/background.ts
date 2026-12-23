@@ -1,52 +1,59 @@
+import { handle } from "@/lib/routes";
+import { actions } from "@/lib/tabs";
+
+const HOST = "xyz.tolly.zatypota";
+
+export type Status = { port?: number; error?: string };
+
 export default defineBackground(() => {
-  // using --load-extension triggers onInstalled instead of onStartup
-  chrome.runtime.onInstalled.addListener(() => {
-    console.log("ON STARTUP");
-    const resultMap: Map<string, any> = new Map();
+  let native: chrome.runtime.Port | undefined;
+  let status: Status = {};
 
-    const nativePort = browser.runtime.connectNative("xyz.tolly.zatypota");
-    nativePort.onMessage.addListener((message, port) => {
-      console.log("NATIVE", message);
+  // The open port also keeps this service worker alive.
+  function connect() {
+    if (native) return;
+    const port = chrome.runtime.connectNative(HOST);
+    native = port;
+    let fatal: string | undefined;
 
-      let path: string;
-      switch (message.action) {
-        case "getPosts":
-          path = "home/";
-          break;
-        default:
-          port.postMessage({
-            id: message.id,
-            error: true,
-            data: "Invalid Action",
-          });
-          return;
+    port.onMessage.addListener(async (message) => {
+      if (message.fatal) fatal = message.fatal;
+      else if (message.listening) status = { port: message.listening };
+      else {
+        const response = await handle(message);
+        // The host may have gone away in the meantime.
+        if (native === port) port.postMessage(response);
       }
-      const url = `https://x.com/${path}`;
-      browser.windows
-        .getCurrent()
-        .then((window) => browser.tabs.create({ windowId: window.id, url }))
-        .then((tab) =>
-          browser.scripting
-            .executeScript({
-              files: ["content-scripts/posts.js"],
-              target: { tabId: tab.id! },
-              injectImmediately: true,
-            })
-            .then((_result) => tab),
-        )
-        .then((tab) => chrome.tabs.sendMessage(tab.id!, message))
-        .then(() => console.log("MESSAGE SENT"));
     });
+    port.onDisconnect.addListener(() => {
+      const crashed = status.port !== undefined;
+      status = { error: fatal ?? chrome.runtime.lastError?.message ?? "zatypota quit" };
+      native = undefined;
+      if (crashed) setTimeout(connect, 1000);
+    });
+  }
 
-    chrome.runtime.onMessage.addListener((message, sender, _sendResponse) => {
-      console.log("CONTENT", JSON.stringify(message).length, message);
-      if (!sender.tab) {
-        nativePort.postMessage({ foo: "BAR" });
-        return;
-      }
-      chrome.tabs.remove(sender.tab.id!);
-      resultMap.set(message.id, message.data);
-      nativePort.postMessage(message);
-    });
+  connect();
+  // Either event starts the service worker, which is all we need from them.
+  chrome.runtime.onStartup.addListener(connect);
+  chrome.runtime.onInstalled.addListener(connect);
+  // Keeps trying after a failure, for example until zatypota is installed.
+  chrome.alarms.create("connect", { periodInMinutes: 0.5 });
+  chrome.alarms.onAlarm.addListener(connect);
+
+  chrome.runtime.onMessage.addListener((message, sender, reply) => {
+    if (message.op === "status") {
+      if (message.retry) connect();
+      reply(status);
+      return;
+    }
+    // A plugin asking for real input in its own tab.
+    const tabId = sender.tab?.id;
+    if (tabId === undefined || !Object.hasOwn(actions, message.op)) return;
+    actions[message.op](tabId, message.args ?? {}).then(
+      () => reply({ value: null }),
+      (error) => reply({ error: error.message }),
+    );
+    return true; // replies later
   });
 });

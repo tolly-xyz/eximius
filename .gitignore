@@ -30,5 +30,4 @@ zig-out
 .zig-cache
 
 # Browser profile
-chrome-profile/*
-!chrome-profile/NativeMessagingHosts/
+chrome-profile

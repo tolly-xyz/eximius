@@ -1,8 +1,0 @@
-{
-  "name": "xyz.tolly.zatypota",
-  "description": "http server to allow external interface with browser",
-  "path": "/home/tolly/projects/eximius/zig-out/bin/zatypota",
-  "type": "stdio",
-  "allowed_origins": ["chrome-extension://iifbbemnpfdgmmlckgpcbhhoamokdgmi/"]
-}
-

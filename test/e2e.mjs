@@ -1,5 +1,5 @@
-// Drives a real browser with zaty. Needs a build, Chromium (or $BROWSER) and,
-// unless HEADLESS is set, a display or xvfb-run.
+// Drives a real browser with zaty. Needs a build (or $ZATY), Chromium (or
+// $BROWSER) and, unless HEADLESS is set, a display or xvfb-run.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
-const zatyPath = join(root, "zig-out/bin/zaty");
+const zatyPath = process.env.ZATY ?? join(root, "zig-out/bin/zaty");
 const headless = Boolean(process.env.HEADLESS);
 const dir = mkdtempSync(join(tmpdir(), "zaty-e2e-"));
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));

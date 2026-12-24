@@ -28,3 +28,6 @@ web-ext.config.ts
 # zig
 zig-out
 .zig-cache
+
+# nix
+result

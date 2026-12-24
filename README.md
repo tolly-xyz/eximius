@@ -27,6 +27,12 @@ zaty click e12
 zaty close
 ```
 
+On Linux with Nix, this builds it and brings its own Chromium:
+
+```sh
+nix profile add git+ssh://git@github.com/tolly-xyz/eximius
+```
+
 `zaty --help` lists every command. If `zaty` can't find Chromium, pass
 `--browser PATH` or set it in a profile. Other Chromium-based browsers may work if
 they accept `--load-extension`; Google Chrome doesn't.
@@ -38,6 +44,15 @@ format, which many coding agents can load. For Claude Code:
 
 ```sh
 mkdir -p ~/.claude/skills/zaty && zaty skill > ~/.claude/skills/zaty/SKILL.md
+```
+
+The Nix package has the same file in `share/skills`. For Hermes Agent, add that
+folder to `~/.hermes/config.yaml`:
+
+```yaml
+skills:
+  external_dirs:
+    - ~/.nix-profile/share/skills
 ```
 
 **Passwords** can be piped in, so that they don't pass through an agent's context:
@@ -177,5 +192,5 @@ bun run check                    # types and unit tests
 bun run test:e2e                 # drives a real browser; HEADLESS=1 needs no display
 ```
 
-`zig build` embeds the extension from `.output/`, so run `bun run build:extension`
+`nix develop` has everything these need. `zig build` embeds the extension from `.output/`, so run `bun run build:extension`
 after changing it.

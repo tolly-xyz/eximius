@@ -5,7 +5,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const config = @import("config");
+const config = @import("config.zig");
 const Bridge = @import("bridge.zig").Bridge;
 const version = @import("build_options").version;
 

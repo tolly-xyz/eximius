@@ -2,9 +2,9 @@
  * A plugin is a script in the extension's plugins/ directory. A comment at the
  * top names its actions and the page each one runs on:
  *
- *     // @action post https://x.com/compose/post
+ *     // @action send https://example.com/compose
  *
- * and the script defines them with `eximius.actions.post = async (args) => …`.
+ * and the script defines them with `eximius.actions.send = async (args) => …`.
  * Files are read on every call, so edits don't need a reload.
  */
 import { HttpError } from "./errors";

@@ -31,3 +31,6 @@ zig-out
 
 # Browser profile
 chrome-profile
+
+# Your own plugins. Site-specific code belongs in its own repo.
+Anelosimus/public/plugins/

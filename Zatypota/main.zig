@@ -1,7 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const config = @import("config");
+const config = @import("config.zig");
 const Bridge = @import("bridge.zig").Bridge;
 const Server = @import("server.zig").Server;
 const install = @import("install.zig");
@@ -96,5 +96,6 @@ fn fatal(bridge: *Bridge, comptime format: []const u8, args: anytype) !void {
 
 test {
     _ = @import("bridge.zig");
+    _ = @import("config.zig");
     _ = @import("server.zig");
 }

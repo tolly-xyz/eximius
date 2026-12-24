@@ -1,15 +1,13 @@
 <!doctype html>
-<!-- A stand-in for X's composer and timeline, which also records everything
-     about its visitor that a real site could notice. -->
+<!-- Records everything about its visitor that a real site could notice. -->
 <meta charset="utf-8">
-<title>X</title>
+<title>observer</title>
 <body style="margin: 0">
 <main>
-  <div id="editor" data-testid="tweetTextarea_0" contenteditable role="textbox" aria-label="Post text"
+  <div id="editor" contenteditable role="textbox" aria-label="Message"
        style="width: 400px; min-height: 80px; white-space: pre-wrap"></div>
-  <button data-testid="tweetButton" disabled>Post</button>
+  <button id="send">Send</button>
 </main>
-<div id="timeline"></div>
 <script>
   const seen = (window.seen = {
     keys: 0, untrusted: 0, resizes: 0, mutations: [], clickOffset: null,
@@ -17,7 +15,7 @@
   });
   const globals = new Set(Object.getOwnPropertyNames(window));
   const editor = document.getElementById("editor");
-  const button = document.querySelector("button");
+  const button = document.getElementById("send");
   addEventListener("resize", () => seen.resizes++);
   document.addEventListener("visibilitychange", () => seen.visibility.push(document.visibilityState));
   for (const type of ["keydown", "input", "mousedown", "click", "wheel"])
@@ -26,14 +24,11 @@
       if (type === "keydown") seen.keys++;
       if (type === "mousedown") seen.clickOffset = event.screenY - event.clientY;
     }, true);
-  editor.addEventListener("input", () => {
-    button.disabled = !editor.innerText.trim() || editor.innerText.length > 280;
-  });
   // anything that changes the DOM apart from typing in the editor
   addEventListener("DOMContentLoaded", () =>
     new MutationObserver((records) => {
       for (const { target, type } of records)
-        if (!editor.contains(target) && target !== button) seen.mutations.push(`${type} on ${target.nodeName}`);
+        if (!editor.contains(target)) seen.mutations.push(`${type} on ${target.nodeName}`);
     }).observe(document, { subtree: true, childList: true, attributes: true }));
 
   const probe = (port) => fetch(`http://127.0.0.1:${port}/`, { mode: "no-cors" })
@@ -53,25 +48,7 @@
     const { host, closed } = await (await fetch("/ports")).json();
     seen.hostProbe = await probe(host);
     seen.closedProbe = await probe(closed);
-    await fetch("/posted", { method: "POST", body: JSON.stringify({ text: editor.innerText, seen }) });
-    const toast = document.createElement("div");
-    toast.dataset.testid = "toast";
-    toast.innerHTML = 'Your post was sent. <a href="/tolly/status/123">View</a>';
-    document.body.append(toast);
+    await fetch("/report", { method: "POST", body: JSON.stringify({ text: editor.innerText, seen }) });
+    document.title = "reported";
   });
-  if (location.pathname === "/home") {
-    let next = 0;
-    const add = () => {
-      for (let i = 0; i < 5; i++) {
-        const n = next++;
-        timeline.insertAdjacentHTML("beforeend", `<article style="height: 300px">
-          <div data-testid="User-Name"><div>User ${n}</div><div>@user${n}·1h</div></div>
-          <a href="/user${n}/status/${n}"><time datetime="2026-01-01T00:00:00Z">1h</time></a>
-          <div data-testid="tweetText">Post ${n}</div>
-          <button data-testid="like">${n}</button></article>`);
-      }
-    };
-    add();
-    addEventListener("scroll", () => next < 50 && add());
-  }
 </script>

@@ -1,4 +1,4 @@
-//! Settings shared by zatypota and its clients.
+//! Where the API token lives and which port to use.
 
 const std = @import("std");
 const Io = std.Io;

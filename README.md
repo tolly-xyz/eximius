@@ -4,10 +4,9 @@ Drive a browser over HTTP, through its native messaging protocol.
 
 - **eximius** is a Chromium extension. It holds all the browser logic.
 - **zatypota** is an HTTP server that the extension starts and talks to.
-- **xeet** is a command-line client for X, and an example of what you can build.
 
 ```
-xeet / curl / agent ──HTTP──> zatypota ──native messaging──> eximius ──> page
+curl / agent / client ──HTTP──> zatypota ──native messaging──> eximius ──> page
 ```
 
 Linux and macOS only.
@@ -35,16 +34,6 @@ The extension's popup says whether it's connected, and why not. Each running
 browser needs its own port: set `ZATYPOTA_PORT` for the browser and its clients.
 If the browser runs with a different `HOME` than your shell, as sandboxed
 packages can, set `ZATYPOTA_CONFIG_DIR` for both.
-
-## xeet
-
-Log in to X in that browser once, then:
-
-```sh
-xeet post "hello"
-echo "hello" | xeet post -
-xeet timeline
-```
 
 ## HTTP API
 
@@ -99,7 +88,8 @@ function, closes the tab and returns the result. Plugins can use the DOM and:
 - `eximius.click`, `type`, `press`, `scroll`, `wait`: same arguments as over HTTP
 - `eximius.find`, `text`, `snapshot`, `sleep`
 
-Put your files in `Anelosimus/public/plugins/` and build. You can also edit them
+Put your files in `Anelosimus/public/plugins/`, which git ignores, and build.
+Site-specific code belongs in its own repo, not this one. You can also edit plugins
 in `.output/chrome-mv3/plugins/` and call them again without reloading, but the
 next build overwrites that copy.
 
@@ -134,5 +124,5 @@ extension's access, so only add ones you trust.
 
 ```sh
 bun run check       # types and unit tests
-bun run test:e2e    # a real browser against a fake X; needs openssl
+bun run test:e2e    # drives a real browser
 ```

@@ -1,14 +1,12 @@
 // Drives a real browser through zatypota. Needs a built extension and host, a
-// display (or xvfb-run), openssl, and Chromium or Chrome for Testing in $BROWSER.
+// display (or xvfb-run), and Chromium or Chrome for Testing in $BROWSER.
 import assert from "node:assert/strict";
-import { execFile, execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { createServer as createTlsServer } from "node:https";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { promisify } from "node:util";
 
 const root = resolve(import.meta.dirname, "..");
 const extension = join(root, ".output/chrome-mv3");
@@ -28,28 +26,21 @@ const port = await freePort();
 const closed = await freePort();
 const env = { ...process.env, ZATYPOTA_CONFIG_DIR: join(dir, "config"), ZATYPOTA_PORT: String(port) };
 
-const posts = [];
-const key = join(dir, "key.pem");
-const cert = join(dir, "cert.pem");
-execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key,
-  "-out", cert, "-days", "2", "-subj", "/CN=x.com"], { stdio: "ignore" });
-const x = createTlsServer({ key: readFileSync(key), cert: readFileSync(cert) }, async (req, res) => {
+const reports = [];
+const site = createServer(async (req, res) => {
   if (req.url === "/ports") return res.end(JSON.stringify({ host: port, closed }));
-  if (req.url === "/posted") {
+  if (req.url === "/report") {
     let body = "";
     for await (const chunk of req) body += chunk;
-    posts.push(JSON.parse(body));
+    reports.push(JSON.parse(body));
     return res.end();
   }
-  res.setHeader("content-type", "text/html");
-  res.end(readFileSync(join(root, "test/x.html")));
-});
-const site = createServer((req, res) => {
   if (req.url === "/data.json") {
     res.setHeader("content-type", "application/json");
     return res.end('{"answer":42}');
   }
   res.setHeader("content-type", "text/html");
+  if (req.url === "/observer") return res.end(readFileSync(join(root, "test/observer.html")));
   res.end(`<title>${req.url}</title><h1>Hello ${req.url}</h1>
     <label>Name <input id=name value=old></label>
     <button onclick="document.title = 'clicked ' + document.querySelector('#name').value">Go</button>
@@ -58,8 +49,7 @@ const site = createServer((req, res) => {
     <button onclick="fetch('/data.json')">Fetch</button><p hidden>secret</p>
     <script>const pageVariable = 7</script><div style="height: 5000px">`);
 });
-const [xPort, sitePort] = await Promise.all([listen(x), listen(site)]);
-const home = `http://127.0.0.1:${sitePort}`;
+const home = `http://127.0.0.1:${await listen(site)}`;
 
 execFileSync(bin("zatypota"), ["install", "--user-data-dir", join(dir, "profile")], { env });
 const token = execFileSync(bin("zatypota"), ["token"], { env }).toString().trim();
@@ -68,9 +58,6 @@ const start = () => spawn(process.env.BROWSER ?? "chromium", [
   `--user-data-dir=${join(dir, "profile")}`,
   `--load-extension=${extension}`,
   "--no-first-run",
-  "--no-proxy-server", // a proxy would resolve the real x.com
-  `--host-resolver-rules=MAP x.com:443 127.0.0.1:${xPort}`,
-  "--ignore-certificate-errors",
   ...(process.env.BROWSER_FLAGS?.split(" ") ?? []),
   "about:blank",
 ], { env, stdio: "ignore" });
@@ -113,7 +100,18 @@ const raw = (...lines) =>
     socket.on("error", () => {});
     socket.on("close", () => done(received));
   });
-const xeet = (...args) => promisify(execFile)(bin("xeet"), args, { env });
+/** Installs a plugin for the length of a test. */
+async function withPlugin(source, test) {
+  const plugins = join(extension, "plugins");
+  const file = join(plugins, "e2e-temporary.js");
+  mkdirSync(plugins, { recursive: true });
+  try {
+    writeFileSync(file, source);
+    await test((source) => writeFileSync(file, source));
+  } finally {
+    rmSync(file, { force: true });
+  }
+}
 
 const tests = {
   async "only authorized local clients get an answer"() {
@@ -133,7 +131,6 @@ const tests = {
     assert.equal((await api("GET", "/tabs/999999")).status, 404);
     assert.equal((await api("POST", "/tabs", { url: "nope" })).status, 400);
     assert.equal((await api("POST", "/plugins/nope/post", {})).status, 404);
-    assert.equal((await api("POST", "/plugins/x/nope", {})).status, 404);
     assert.equal((await api("GET", "/tabs?timeout=0")).status, 400);
     assert.equal((await api("POST", "/tabs", { url: "x".repeat(950 * 1024) })).status, 413);
     assert.equal((await api("POST", "/tabs", { url: `http://127.0.0.1:${closed}/` })).status, 502);
@@ -196,33 +193,47 @@ const tests = {
   },
 
   async "plugins can be edited without a reload"() {
-    const file = join(extension, "plugins/e2e-temporary.js");
     const plugin = (version) => `// @action read ${home}/{page}
       eximius.actions.read = async ({ page }) => {
         await eximius.wait({ selector: "h1" });
         return [${version}, page, document.querySelector("h1").innerText];
       };`;
-    try {
-      for (const version of [1, 2]) {
-        writeFileSync(file, plugin(version));
-        assert.deepEqual(await ok("POST", "/plugins/e2e-temporary/read", { page: "a b" }),
-          [version, "a b", "Hello /a%20b"]);
-      }
-      assert.equal((await api("POST", "/plugins/e2e-temporary/read", {})).status, 400);
-    } finally {
-      rmSync(file);
-    }
+    await withPlugin(plugin(1), async (rewrite) => {
+      const read = (args) => api("POST", "/plugins/e2e-temporary/read", args);
+      assert.deepEqual((await read({ page: "a b" })).data, [1, "a b", "Hello /a%20b"]);
+      rewrite(plugin(2));
+      assert.deepEqual((await read({ page: "c" })).data, [2, "c", "Hello /c"]);
+      assert.equal((await read({})).status, 400);
+      assert.equal((await api("POST", "/plugins/e2e-temporary/nope", {})).status, 404);
+    });
   },
 
-  async "xeet posts, and X notices nothing"() {
+  async "a plugin that times out is stopped"() {
     const before = (await ok("GET", "/tabs")).length;
-    const text = "Hello from xeet! 🕷\n\nüber #zig @tolly";
-    const { stdout } = await xeet("post", text);
-    assert.equal(stdout, "https://x.com/tolly/status/123\n");
-    assert.equal(posts.length, 1);
-    const [{ text: posted, seen }] = posts;
-    assert.equal(posted.replace(/\s+/g, " ").trim(), text.replace(/\s+/g, " "));
+    await withPlugin(`// @action hang ${home}/hang
+      eximius.actions.hang = () => new Promise(() => {});`, async () => {
+      assert.equal((await api("POST", "/plugins/e2e-temporary/hang?timeout=1500", {})).status, 504);
+    });
+    await sleep(200);
+    assert.equal((await ok("GET", "/tabs")).length, before);
+  },
+
+  async "a page notices nothing while a plugin uses it"() {
+    const before = (await ok("GET", "/tabs")).length;
+    const text = "Hello, World! 🕷\n\nüber #tag @name";
+    await withPlugin(`// @action send ${home}/observer
+      eximius.actions.send = async ({ text }) => {
+        await eximius.type({ selector: "#editor", text });
+        await eximius.click({ selector: "#send" });
+        while (document.title !== "reported") await eximius.sleep(50);
+        return "sent";
+      };`, async () => {
+      assert.equal(await ok("POST", "/plugins/e2e-temporary/send", { text }), "sent");
+    });
+    assert.equal(reports.length, 1);
+    const [{ text: typed, seen }] = reports;
     console.log("  seen by the page:", JSON.stringify(seen));
+    assert.equal(typed.replace(/\s+/g, " ").trim(), text.replace(/\s+/g, " "));
     assert.ok(seen.keys > 20);
     assert.equal(seen.untrusted, 0);
     assert.deepEqual(seen.mutations, []);
@@ -237,18 +248,6 @@ const tests = {
     assert.equal(seen.hostProbe, seen.closedProbe);
     await sleep(200);
     assert.equal((await ok("GET", "/tabs")).length, before, "the plugin's tab is closed");
-  },
-
-  async "xeet doesn't post what X would refuse"() {
-    await assert.rejects(xeet("post", "x".repeat(281)), /not posted/);
-    await assert.rejects(xeet("post", " "), /nothing to post/);
-    assert.equal(posts.length, 1);
-  },
-
-  async "xeet reads the timeline"() {
-    const { stdout } = await xeet("timeline");
-    assert.match(stdout, /^User 0 @user0 · 2026-01-01T00:00:00Z\nPost 0\nhttps:\/\/x.com\/user0\/status\/0\n/);
-    assert.equal(stdout.match(/^Post \d+$/gm).length, 10);
   },
 
   async "a second browser can't take over the port"() {

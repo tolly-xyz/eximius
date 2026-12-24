@@ -3,11 +3,13 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 const zatyPath = process.env.ZATY ?? join(root, "zig-out/bin/zaty");
@@ -98,13 +100,14 @@ site.on("upgrade", (req, socket) => {
 const home = `http://127.0.0.1:${await listen(site)}`;
 
 /** Runs zaty, and returns what it prints. Fails if it does. */
-const zatyWith = (input, ...args) =>
+const runWith = (program, input, ...args) =>
   new Promise((done, fail) => {
-    const child = execFile(zatyPath, args, { env }, (error, stdout, stderr) =>
+    const child = execFile(program, args, { env }, (error, stdout, stderr) =>
       error ? fail(new Error(stderr.trim() || error.message)) : done(stdout.trimEnd()));
     child.stdin.on("error", () => {}); // it may exit without reading
     child.stdin.end(input);
   });
+const zatyWith = (input, ...args) => runWith(zatyPath, input, ...args);
 const zaty = (...args) => zatyWith("", ...args);
 let token;
 
@@ -217,43 +220,63 @@ const tests = {
     const [, target] = (await ok("GET", `/tabs/${id}/snapshot`)).match(/button "Fetch" \[(e\d+)\]/);
     await ok("POST", `/tabs/${id}/click`, { target });
     await sleep(500);
-    const [entry] = await ok("GET", `/tabs/${id}/network`);
-    assert.equal(entry.status, 200);
-    assert.deepEqual(JSON.parse(entry.body), { answer: 42 });
-    assert.deepEqual(await ok("GET", `/tabs/${id}/network`), []);
+    const { entries: [entry, ...rest], missing } = await ok("GET", `/tabs/${id}/network`);
+    assert.deepEqual([rest, missing], [[], 0]);
+    assert.deepEqual(entry, { id: 1, type: "fetch", method: "GET", status: 200, mime: "application/json",
+      url: `${home}/data.json`, size: 13, preview: '{"answer":42}' });
+    assert.equal((await ok("GET", `/tabs/${id}/network?id=1`)).body, '{"answer":42}');
+    assert.deepEqual((await ok("GET", `/tabs/${id}/network?after=1`)).entries, []);
+    assert.equal((await api("GET", `/tabs/${id}/network?id=2`)).status, 404);
+    assert.equal((await api("POST", `/tabs/${id}/network`, { types: ["nope"] })).status, 400);
     await ok("DELETE", `/tabs/${id}`);
   },
 
-  async "live messages can be captured"() {
-    const show = async () => JSON.parse(await zaty("network", "show"));
-    const summary = (entries) => entries.filter((entry) => entry.direction)
-      .map(({ url, type, direction, event, body, base64 }) =>
-        [url && new URL(url).pathname, type, direction, event ?? null, body, base64 ?? false].join(" ")).sort();
-    const socket = ["/socket websocket received  AP8= true", "/socket websocket received  last false",
-      "/socket websocket sent  from page false"];
+  async "only the network traffic asked for is recorded"() {
+    // Numbers depend on what arrives first, so leave them out.
+    const show = async (...args) => (await zaty("network", "show", ...args)).split("\n");
+    const lines = async (...args) => (await show(...args)).map((line) => line.replace(/^\d+ {2}/, "")).sort();
+    const at = home.replace("http:", "ws:");
+    const socket = [`websocket  received  ${at}/socket  2 B  (binary)`, `websocket  received  ${at}/socket  4 B  last`,
+      `websocket  sent  ${at}/socket  9 B  from page`];
+    const event = `eventsource  received  ${home}/events  3 B  price: 101`;
+    const record = async (...args) => {
+      await zaty("network", "start", ...args);
+      await zaty("reload");
+      await sleep(400);
+    };
 
     await zaty("goto", `${home}/live`);
-    await zaty("network", "start");
-    await zaty("reload");
-    await zaty("wait", "--url", "/live");
-    await sleep(500);
-    assert.deepEqual(summary(await show()), ["/events eventsource received price 101 false", ...socket]);
-    assert.deepEqual(await show(), []);
+    await assert.rejects(zaty("network", "show"), /nothing is being recorded/);
+    await record();
+    assert.deepEqual(await lines(), [event, ...socket]); // not the page itself
+    assert.deepEqual(await lines(), [event, ...socket]); // reading doesn't remove them
+    const binary = (await show()).find((line) => line.endsWith("(binary)")).split(" ")[0];
+    assert.equal(await zaty("network", "show", binary), Buffer.from([0, 255]).toString());
+    assert.deepEqual(await show("--after", "4"), ["nothing yet"]);
 
-    await zaty("network", "start", "/socket");
-    await zaty("reload");
-    await sleep(500);
-    assert.deepEqual(summary(await show()), socket);
+    await record("/socket");
+    assert.deepEqual(await lines(), socket);
+    await record("--type", "eventsource,document");
+    const [page, ...others] = await lines();
+    assert.ok(page.startsWith(`document  GET 200  ${home}/live  `));
+    assert.deepEqual(others, [event]);
+    await record("--type", "all");
+    assert.ok((await lines()).some((line) => line.startsWith(`document  GET 200  ${home}/live  `)));
+    await assert.rejects(zaty("network", "start", "--type", "nope"), /unknown type nope; use document/);
 
     // More than fits: the newest are kept, and responses aren't pushed out.
     await zaty("network", "start");
-    await zaty("eval", "fetch('/data.json').then(() => { new WebSocket(`ws://${location.host}/socket?1500`) })", "--main");
-    await sleep(1000);
-    const [first, ...rest] = await show();
-    assert.deepEqual(first, { dropped: 502 });
-    assert.equal(rest.filter(({ direction }) => direction).length, 1000);
-    assert.equal(rest.at(-1).body, "last");
-    assert.ok(rest.some(({ url }) => url.endsWith("/data.json")));
+    await zaty("eval", "fetch('/data.json').then((r) => r.text()).then(() => { new WebSocket(`ws://${location.host}/socket?1500`) })", "--main");
+    await sleep(800);
+    const all = await show("--after", "0");
+    assert.equal(all.shift(), "(502 had to make room for newer ones)");
+    assert.equal(all.length, 1001);
+    assert.match(all[0], /^1 {2}fetch {2}GET 200 .*data\.json {2}13 B {2}\{"answer":42\}$/);
+    assert.match(all.at(-1), /last$/);
+    const short = await show();
+    assert.equal(short.length, 52);
+    assert.equal(short[1], "(951 older; --after 0 shows them)");
+    await assert.rejects(zaty("network", "show", "2"), /had to make room/);
     await zaty("network", "stop");
     await zaty("close-tab");
   },
@@ -414,6 +437,39 @@ const tests = {
     await assert.rejects(zaty("-p", "other", "tabs"), /zaty open other/);
   },
 
+  async "updating and rolling back keeps the extension's ID and data"() {
+    // The program has the extension inside it, uncompressed, so a copy with one
+    // message changed is a different version. Nix puts a wrapper around it.
+    const wrapped = join(dirname(realpathSync(zatyPath)), ".zaty-wrapped");
+    const program = readFileSync(existsSync(wrapped) ? wrapped : zatyPath);
+    const at = program.indexOf("no current tab;");
+    assert.ok(at > 0 && program.indexOf("no current tab;", at + 1) < 0);
+    program.write("NO CURRENT TAB;", at);
+    const changed = join(dir, "zaty-changed");
+    writeFileSync(changed, program, { mode: 0o755 });
+
+    const { browser } = JSON.parse(readFileSync(join(data, "main/launch.json"), "utf8"));
+    profile("updated", { port: await freePort(), headless: true, browser });
+    const ids = new Set();
+    await withPlugin(`// @action count ${home}/count
+      zaty.actions.count = async () => {
+        const { n = 0 } = await chrome.storage.local.get("n");
+        await chrome.storage.local.set({ n: n + 1 });
+        return { n, id: chrome.runtime.id };
+      };`, async () => {
+      for (const [i, version] of [zatyPath, changed, zatyPath, changed, changed].entries()) {
+        await runWith(version, "", "open", "updated");
+        await assert.rejects(runWith(version, "", "-p", "updated", "snapshot"),
+          version === changed ? /NO CURRENT TAB/ : /no current tab/);
+        const { n, id } = JSON.parse(await runWith(version, "", "-p", "updated", "run", plugin, "count"));
+        assert.equal(n, i);
+        ids.add(id);
+        await runWith(version, "", "close", "updated");
+      }
+    });
+    assert.equal(ids.size, 1);
+  },
+
   async "a reopened browser keeps its port, token and cookies"() {
     await zaty("goto", home);
     await zaty("eval", "document.cookie = 'kept=yes; max-age=1000'", "--main");
@@ -453,5 +509,6 @@ try {
 }
 await zaty("close").catch(() => {});
 await zaty("close", "other").catch(() => {});
+await zaty("close", "updated").catch(() => {});
 rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 process.exit(failures ? 1 : 0);

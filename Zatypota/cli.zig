@@ -57,7 +57,7 @@ const commands = [_]Command{
     .{ .name = "dialog", .usage = "[accept [TEXT] | dismiss]", .help = "show or answer an alert, confirm or prompt", .max = 2, .run = dialog },
 
     .{ .name = "eval", .usage = "JAVASCRIPT", .help = "run code apart from the page's own scripts, or among them with --main", .min = 1, .max = 1, .options = &.{"main"}, .run = eval },
-    .{ .name = "network", .usage = "start [URL_PART] | show | stop", .help = "record responses, WebSocket messages and server-sent events; start before the page connects", .min = 1, .max = 2, .run = network },
+    .{ .name = "network", .usage = "start [URL_PART] | show [NUMBER] | stop", .help = "record fetches and live messages, list them, or print one in full", .min = 1, .max = 2, .options = &.{ "type=", "after=" }, .run = network },
     .{ .name = "run", .usage = "PLUGIN ACTION [NAME=VALUE...]", .help = "run a plugin; NAME=- reads stdin", .min = 2, .max = 100, .options = &.{"keep"}, .run = plugin },
     .{ .name = "call", .usage = "METHOD PATH [JSON|-]", .help = "make a raw API request", .min = 2, .max = 3, .run = call },
 };
@@ -508,12 +508,73 @@ fn eval(c: *Cli) !void {
 
 fn network(c: *Cli) !void {
     if (std.mem.eql(u8, c.args[0], "start")) {
-        _ = try c.tabRequest(.POST, "network", try c.json(.{ .match = c.arg(1) }));
+        var types: ?[]const []const u8 = null;
+        if (c.options.get("type")) |value| {
+            var names: std.ArrayList([]const u8) = .empty;
+            var parts = std.mem.splitScalar(u8, value, ',');
+            while (parts.next()) |part| try names.append(c.arena, part);
+            types = names.items;
+        }
+        _ = try c.tabRequest(.POST, "network", try c.json(.{ .match = c.arg(1), .types = types }));
     } else if (std.mem.eql(u8, c.args[0], "stop")) {
         _ = try c.tabRequest(.DELETE, "network", null);
     } else if (std.mem.eql(u8, c.args[0], "show")) {
-        try c.printLine(try c.tabRequest(.GET, "network", null));
+        if (c.arg(1)) |id| try printEntry(c, id) else try listEntries(c);
     } else fatal("usage: zaty network {s}", .{c.command.usage});
+}
+
+const Entry = struct {
+    id: u64,
+    type: []const u8,
+    url: []const u8 = "(unknown URL)",
+    method: ?[]const u8 = null,
+    status: ?u16 = null,
+    direction: ?[]const u8 = null,
+    event: ?[]const u8 = null,
+    size: u64 = 0,
+    binary: bool = false,
+    preview: []const u8 = "",
+    body: ?[]const u8 = null,
+    base64: bool = false,
+};
+
+/// Without --after, only this many, to keep it short.
+const listed_entries = 50;
+
+fn listEntries(c: *Cli) !void {
+    const after = c.options.get("after");
+    const route = if (after) |id| try std.fmt.allocPrint(c.arena, "network?after={s}", .{try encode(c.arena, id)}) else "network";
+    const reply = try c.tabRequest(.GET, route, null);
+    const List = struct { entries: []const Entry, missing: u64 };
+    const list_of = try std.json.parseFromSliceLeaky(List, c.arena, reply, .{ .ignore_unknown_fields = true });
+
+    if (list_of.missing > 0) try c.out.print("({d} had to make room for newer ones)\n", .{list_of.missing});
+    var entries = list_of.entries;
+    if (after == null and entries.len > listed_entries) {
+        try c.out.print("({d} older; --after 0 shows them)\n", .{entries.len - listed_entries});
+        entries = entries[entries.len - listed_entries ..];
+    }
+    for (entries) |entry| {
+        try c.out.print("{d}  {s}  ", .{ entry.id, entry.type });
+        if (entry.direction) |direction| try c.out.print("{s}  ", .{direction}) else //
+        try c.out.print("{s} {d}  ", .{ entry.method orelse "", entry.status orelse 0 });
+        try c.out.print("{s}  {d} B  ", .{ entry.url, entry.size });
+        if (entry.event) |event| try c.out.print("{s}: ", .{event});
+        try c.out.print("{s}\n", .{if (entry.binary) "(binary)" else entry.preview});
+    }
+    if (entries.len == 0) try c.out.writeAll("nothing yet\n");
+}
+
+/// Only the body, so that it can be piped to something that understands it.
+fn printEntry(c: *Cli, id: []const u8) !void {
+    const reply = try c.tabRequest(.GET, try std.fmt.allocPrint(c.arena, "network?id={s}", .{try encode(c.arena, id)}), null);
+    const entry = try std.json.parseFromSliceLeaky(Entry, c.arena, reply, .{ .ignore_unknown_fields = true });
+    const body = entry.body orelse fatal("{s} has no body", .{id});
+    if (!entry.base64) return c.printLine(body);
+    const decoder = std.base64.standard.Decoder;
+    const bytes = try c.arena.alloc(u8, try decoder.calcSizeForSlice(body));
+    try decoder.decode(bytes, body);
+    try c.out.writeAll(bytes);
 }
 
 fn plugin(c: *Cli) !void {

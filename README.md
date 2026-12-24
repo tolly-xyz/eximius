@@ -111,6 +111,9 @@ closes the tab and prints the result. Plugins can use the DOM and:
 - `zaty.click`, `hover`, `type`, `press`, `select`, `scroll`, `wait`, which take the
   same arguments as over HTTP
 - `zaty.find`, `text`, `snapshot`, `sleep`
+- `chrome.storage.local`, which lasts between runs and which pages can't see. All
+  plugins share it, so put the plugin's name in the keys. The page's own
+  `localStorage` is visible to the site.
 
 Plugins run with the extension's access, so only add ones you trust. Site-specific
 code belongs in its own repo, not this one.
@@ -150,15 +153,27 @@ like `{"error": "…"}`. Add `?timeout=MS` to any request (default 30000).
 | `GET /tabs/ID/dialog` | |
 | `POST /tabs/ID/dialog` | `accept`: `true` or `false`; `text` |
 | `POST /tabs/ID/eval` | `expression`; `world`: `isolated` or `main` |
-| `POST`, `GET`, `DELETE /tabs/ID/network` | start (`match`: part of a URL), read, stop |
+| `POST /tabs/ID/network` | starts recording; `match`: part of a URL, `types`: a list |
+| `GET /tabs/ID/network` | lists what was recorded; `?after=N` for newer, `?id=N` for one in full |
+| `DELETE /tabs/ID/network` | stops recording |
 | `POST /tabs/ID/detach` | lets go of the tab |
 | `POST /plugins/NAME/ACTION` | the action's arguments; `?keep` leaves its tab open |
 
-`network` also records WebSocket messages and server-sent events, with a `direction`.
-Start it before the page connects, for example by reloading afterwards: `match`
-can't apply to connections that were already open. It keeps the last 200 responses
-and 1000 messages, and begins with `{"dropped": N}` if there were more. Connections
-made by workers aren't covered.
+`network` records nothing until it's started, and then only the types asked for:
+`fetch` (including XHR), `websocket` and `eventsource` by default. The others are
+`document`, `stylesheet`, `image`, `media`, `font`, `script`, `other` and `all`.
+Start it before the page connects, for example by reloading afterwards, because
+the URL of a connection that was already open isn't known. The last 200 responses
+and 1000 messages are kept, and reading them doesn't remove them. Connections made
+by workers aren't covered.
+
+```sh
+zaty network start /api --type fetch,websocket
+zaty reload
+zaty network show              # one line each, with a number
+zaty network show 12           # the whole body of number 12
+zaty network show --after 12   # only what's newer
+```
 
 Only the top frame is covered: snapshots and clicks don't reach into iframes.
 

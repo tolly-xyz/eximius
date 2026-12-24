@@ -24,6 +24,8 @@ zaty snapshot
 - If content loads late, use `zaty wait "Results"` instead of sleeping.
 - An error means that the step failed, except for a timeout: the action may still
   have happened. Check before you repeat anything that sends, buys or deletes.
+- When the data you want arrives over the network, `zaty network start`, `zaty reload`
+  and `zaty network show` can beat reading the page. Print single entries by number.
 - `zaty --help` lists the rest.
 
 ## Signing in

@@ -175,17 +175,24 @@ fn unpack(io: Io, arena: Allocator, profile: Profile, dir_path: []const u8, site
     var tar: Io.Reader = .fixed(extension_tar);
     try std.tar.extract(io, dir, &tar, .{});
 
+    // Chromium caches the background script under its name, and would keep running
+    // an older version. It needs a name that was never used, and a new version.
+    const build = try buildNumber(io, arena, profile, extension_tar);
+    const script = try std.fmt.allocPrint(arena, "background-{d}.js", .{build});
+    try dir.rename("background.js", dir, script, io);
+
     const text = try dir.readFileAlloc(io, "manifest.json", arena, .limited(1024 * 1024));
     var manifest = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
     try manifest.object.put(arena, "key", .{ .string = try extensionKey(io, arena, profile) });
+    try manifest.object.put(arena, "version", .{ .string = try std.fmt.allocPrint(arena, "1.{d}", .{build}) });
+    try manifest.object.getPtr("background").?.object.put(arena, "service_worker", .{ .string = script });
     try dir.writeFile(io, .{ .sub_path = "manifest.json", .data = try std.json.Stringify.valueAlloc(arena, manifest, .{}) });
     try dir.writeFile(io, .{ .sub_path = "settings.json", .data = try std.json.Stringify.valueAlloc(arena, .{ .sites = sites }, .{}) });
 }
 
 /// Chromium derives the extension's ID from this. It's meant to be a public key,
-/// but any bytes will do. It mixes a secret of the profile's, so that sites can't
-/// know the ID, with the extension's contents, because Chromium would otherwise
-/// keep running its cached copy of an older version.
+/// but any bytes will do. It's from a secret of the profile's, so that sites can't
+/// know the ID. The ID must never change, or plugins would lose what they stored.
 fn extensionKey(io: Io, arena: Allocator, profile: Profile) ![]const u8 {
     const path = try profile.path(arena, "extension-secret");
     const secret = cwd().readFileAlloc(io, path, arena, .limited(1024)) catch |err| switch (err) {
@@ -198,16 +205,35 @@ fn extensionKey(io: Io, arena: Allocator, profile: Profile) ![]const u8 {
         },
         else => return err,
     };
-    return deriveKey(arena, secret, extension_tar);
+    return deriveKey(arena, secret);
 }
 
-fn deriveKey(arena: Allocator, secret: []const u8, content: []const u8) ![]const u8 {
-    var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
-    hash.update(secret);
-    hash.update(content);
+fn deriveKey(arena: Allocator, secret: []const u8) ![]const u8 {
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(secret, &hash, .{});
     const encoder = std.base64.standard.Encoder;
     const key = try arena.alloc(u8, encoder.calcSize(32));
-    return encoder.encode(key, &hash.finalResult());
+    return encoder.encode(key, &hash);
+}
+
+/// Counts the changes to the extension that this profile has seen. Going back to
+/// an older one counts too.
+fn buildNumber(io: Io, arena: Allocator, profile: Profile, content: []const u8) !u16 {
+    const Build = struct { number: u16, sha256: []const u8 };
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(content, &hash, .{});
+    const hex = std.fmt.bytesToHex(hash, .lower);
+
+    const path = try profile.path(arena, "extension-build.json");
+    var number: u16 = 1;
+    if (cwd().readFileAlloc(io, path, arena, .limited(1024))) |text| {
+        const last = try std.json.parseFromSliceLeaky(Build, arena, text, .{});
+        if (std.mem.eql(u8, last.sha256, &hex)) return last.number;
+        number = last.number + 1;
+    } else |err| if (err != error.FileNotFound) return err;
+    const build: Build = .{ .number = number, .sha256 = &hex };
+    try cwd().writeFile(io, .{ .sub_path = path, .data = try std.json.Stringify.valueAlloc(arena, build, .{}) });
+    return number;
 }
 
 fn extensionId(key: []const u8) ![32]u8 {
@@ -249,10 +275,9 @@ test extensionId {
 test deriveKey {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const key = try deriveKey(arena.allocator(), "secret", "v1");
-    try std.testing.expectEqualStrings(key, try deriveKey(arena.allocator(), "secret", "v1"));
-    try std.testing.expect(!std.mem.eql(u8, key, try deriveKey(arena.allocator(), "secret", "v2")));
-    try std.testing.expect(!std.mem.eql(u8, key, try deriveKey(arena.allocator(), "other", "v1")));
+    const key = try deriveKey(arena.allocator(), "secret");
+    try std.testing.expectEqualStrings(key, try deriveKey(arena.allocator(), "secret"));
+    try std.testing.expect(!std.mem.eql(u8, key, try deriveKey(arena.allocator(), "other")));
 }
 
 test majorVersion {

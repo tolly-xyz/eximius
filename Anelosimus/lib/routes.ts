@@ -1,6 +1,6 @@
 import { cdp, detach, openDialog, unlessDialog } from "./debugger";
 import { HttpError } from "./errors";
-import { drainCapture, startCapture, stopCapture } from "./network";
+import { getEntry, listCapture, startCapture, stopCapture } from "./network";
 import { callPage } from "./page";
 import { runPlugin } from "./plugins";
 import { checkAllowed } from "./settings";
@@ -141,9 +141,16 @@ async function pageRoute(method: string, tabId: number, name: string, context: C
     case "POST eval":
       return evaluate(tabId, body);
     case "POST network":
-      return startCapture(tabId, body.match);
-    case "GET network":
-      return drainCapture(tabId);
+      return startCapture(tabId, body);
+    case "GET network": {
+      const number = (name: string) => {
+        const value = query.get(name);
+        if (value !== null && !/^\d+$/.test(value)) throw new HttpError(400, `${name} must be a number`);
+        return value === null ? undefined : Number(value);
+      };
+      const id = number("id");
+      return id === undefined ? listCapture(tabId, number("after") ?? 0) : getEntry(tabId, id);
+    }
     case "DELETE network":
       return stopCapture(tabId);
   }

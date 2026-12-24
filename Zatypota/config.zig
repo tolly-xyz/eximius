@@ -10,18 +10,18 @@ pub const token_len = 64;
 pub const Token = [token_len]u8;
 
 pub fn port(env: *const EnvMap) !u16 {
-    const text = env.get("ZATYPOTA_PORT") orelse return default_port;
+    const text = env.get("ZATY_PORT") orelse return default_port;
     return std.fmt.parseInt(u16, text, 10) catch error.InvalidPort;
 }
 
 pub fn dir(arena: Allocator, env: *const EnvMap) ![]const u8 {
     // For browsers that start zatypota with a different HOME than your shell's.
-    if (env.get("ZATYPOTA_CONFIG_DIR")) |path| return path;
+    if (env.get("ZATY_CONFIG_DIR")) |path| return path;
     if (env.get("XDG_CONFIG_HOME")) |base| {
-        if (base.len > 0) return std.fs.path.join(arena, &.{ base, "eximius" });
+        if (base.len > 0) return std.fs.path.join(arena, &.{ base, "zatypota" });
     }
     const home = env.get("HOME") orelse return error.NoHomeDirectory;
-    return std.fs.path.join(arena, &.{ home, ".config", "eximius" });
+    return std.fs.path.join(arena, &.{ home, ".config", "zatypota" });
 }
 
 pub fn readToken(io: Io, arena: Allocator, env: *const EnvMap) !Token {
@@ -61,9 +61,9 @@ test port {
     var env = EnvMap.init(std.testing.allocator);
     defer env.deinit();
     try std.testing.expectEqual(default_port, try port(&env));
-    try env.put("ZATYPOTA_PORT", "8080");
+    try env.put("ZATY_PORT", "8080");
     try std.testing.expectEqual(8080, try port(&env));
-    try env.put("ZATYPOTA_PORT", "nope");
+    try env.put("ZATY_PORT", "nope");
     try std.testing.expectError(error.InvalidPort, port(&env));
 }
 

@@ -1,6 +1,6 @@
 {
-  "name": "eximius",
-  "description": "zombie spider browser",
+  "name": "zatypota",
+  "description": "Drive a browser over HTTP",
   "private": true,
   "version": "0.1.0",
   "type": "module",
@@ -8,7 +8,7 @@
     "build": "wxt build && zig build",
     "check": "tsc --noEmit && zig build check test",
     "test:e2e": "node test/e2e.mjs",
-    "browser": "bun run build && zig-out/bin/zatypota install --user-data-dir chrome-profile && ${BROWSER:-chromium} --user-data-dir=\"$PWD/chrome-profile\" --load-extension=\"$PWD/.output/chrome-mv3\" --silent-debugger-extension-api",
+    "browser": "bun run build && zig-out/bin/zaty install --user-data-dir chrome-profile && ${BROWSER:-chromium} --user-data-dir=\"$PWD/chrome-profile\" --load-extension=\"$PWD/.output/chrome-mv3\" --silent-debugger-extension-api",
     "zip": "wxt zip",
     "postinstall": "wxt prepare"
   },

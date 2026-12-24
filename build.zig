@@ -14,7 +14,7 @@ pub fn build(b: *std.Build) void {
     });
     module.addOptions("build_options", options);
 
-    const exe = b.addExecutable(.{ .name = "zatypota", .root_module = module });
+    const exe = b.addExecutable(.{ .name = "zaty", .root_module = module });
     b.installArtifact(exe);
 
     const check_step = b.step("check", "Check that everything compiles");

@@ -1,21 +1,22 @@
-# eximius
+# zatypota
 
 Drive a browser over HTTP, through its native messaging protocol.
 
-- **eximius** is a Chromium extension. It holds all the browser logic.
-- **zatypota** is an HTTP server that the extension starts and talks to.
+*Zatypota* is a wasp whose larva rides on the social spider *Anelosimus eximius*
+and takes control of it. Here, `Zatypota/` is an HTTP server and `Anelosimus/` is
+the Chromium extension that starts it. The extension holds all the browser logic.
 
 ```
-curl / agent / client ──HTTP──> zatypota ──native messaging──> eximius ──> page
+curl / agent / client ──HTTP──> zaty ──native messaging──> extension ──> page
 ```
 
 Linux and macOS only.
 
 ## Setup
 
-You need Zig 0.17, Bun, and Chromium or Chrome for Testing. (Regular Chrome
-ignores `--load-extension`; there, load `.output/chrome-mv3` by hand from
-`chrome://extensions`.)
+You need Zig 0.17, Bun, and a Chromium-based browser. Chromium and Microsoft Edge
+are tested. Google Chrome ignores `--load-extension`; there, load
+`.output/chrome-mv3` by hand from `chrome://extensions`, once per profile.
 
 ```sh
 bun install
@@ -26,19 +27,19 @@ To use another profile, register zatypota with it and start the browser yourself
 
 ```sh
 bun run build
-zig-out/bin/zatypota install --user-data-dir DIR    # or no flag, for installed browsers
+zig-out/bin/zaty install --user-data-dir DIR    # or no flag, for installed browsers
 chromium --user-data-dir=DIR --load-extension=$PWD/.output/chrome-mv3 --silent-debugger-extension-api
 ```
 
 The extension's popup says whether it's connected, and why not. Each running
-browser needs its own port: set `ZATYPOTA_PORT` for the browser and its clients.
+browser needs its own port: set `ZATY_PORT` for the browser and its clients.
 If the browser runs with a different `HOME` than your shell, as sandboxed
-packages can, set `ZATYPOTA_CONFIG_DIR` for both.
+packages can, set `ZATY_CONFIG_DIR` for both.
 
 ## HTTP API
 
 ```sh
-curl -H "Authorization: Bearer $(zatypota token)" http://127.0.0.1:42069/tabs
+curl -H "Authorization: Bearer $(zaty token)" http://127.0.0.1:42069/tabs
 ```
 
 Bodies are JSON objects. Errors look like `{"error": "…"}`. Add `?timeout=MS` to
@@ -76,8 +77,8 @@ in the browser, so only the call and its result cross the native bridge.
 ```js
 // @action title https://example.com/{page}
 
-eximius.actions.title = async ({ page }) => {
-  await eximius.wait({ selector: "h1" });
+zaty.actions.title = async ({ page }) => {
+  await zaty.wait({ selector: "h1" });
   return { page, title: document.querySelector("h1").innerText };
 };
 ```
@@ -85,8 +86,8 @@ eximius.actions.title = async ({ page }) => {
 `POST /plugins/example/title` with `{"page": "about"}` opens the URL, runs the
 function, closes the tab and returns the result. Plugins can use the DOM and:
 
-- `eximius.click`, `type`, `press`, `scroll`, `wait`: same arguments as over HTTP
-- `eximius.find`, `text`, `snapshot`, `sleep`
+- `zaty.click`, `type`, `press`, `scroll`, `wait`: same arguments as over HTTP
+- `zaty.find`, `text`, `snapshot`, `sleep`
 
 Put your files in `Anelosimus/public/plugins/`, which git ignores, and build.
 Site-specific code belongs in its own repo, not this one. You can also edit plugins
@@ -116,7 +117,7 @@ What can still give you away:
 ## Security
 
 Anyone with the token controls every site you're logged in to. It's stored in
-`~/.config/eximius/token`, readable only by you. zatypota listens only on
+`~/.config/zatypota/token`, readable only by you. zatypota listens only on
 127.0.0.1 and drops requests that come from web pages. Plugins run with the
 extension's access, so only add ones you trust.
 

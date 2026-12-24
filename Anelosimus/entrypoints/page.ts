@@ -4,7 +4,7 @@
  */
 export default defineUnlistedScript(() => {
   const scope = globalThis as any;
-  if (scope.eximius) return;
+  if (scope.zaty) return;
 
   type Target = { ref?: string; selector?: string };
 
@@ -214,7 +214,7 @@ export default defineUnlistedScript(() => {
     return reply.value;
   };
 
-  scope.eximius = {
+  scope.zaty = {
     /** Plugins add their actions here. */
     actions: {},
     find,

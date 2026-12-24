@@ -10,13 +10,13 @@ const usage =
     \\Drive a browser over HTTP. The browser starts zatypota itself; you only
     \\need to register it.
     \\
-    \\  zatypota install                        register with installed browsers
-    \\  zatypota install --user-data-dir DIR    register with one browser profile
-    \\  zatypota token                          print the API token
-    \\  zatypota --version
+    \\  zaty install                        register with installed browsers
+    \\  zaty install --user-data-dir DIR    register with one browser profile
+    \\  zaty token                          print the API token
+    \\  zaty --version
     \\
-    \\Set ZATYPOTA_PORT in the browser's environment to change the port (42069).
-    \\Set ZATYPOTA_CONFIG_DIR, there and in your shell, to move the token.
+    \\Set ZATY_PORT in the browser's environment to change the port (42069).
+    \\Set ZATY_CONFIG_DIR, there and in your shell, to move the token.
     \\
 ;
 
@@ -37,7 +37,7 @@ pub fn main(init: std.process.Init) !void {
         const dir: ?[]const u8 = switch (args.len) {
             2 => null,
             4 => if (std.mem.eql(u8, args[2], "--user-data-dir")) args[3] else std.process.fatal("unknown option {s}", .{args[2]}),
-            else => std.process.fatal("usage: zatypota install [--user-data-dir DIR]", .{}),
+            else => std.process.fatal("usage: zaty install [--user-data-dir DIR]", .{}),
         };
         install.install(io, arena, init.environ_map, dir, out) catch |err| switch (err) {
             error.NoBrowserFound => std.process.fatal("no browser profile found; pass --user-data-dir DIR", .{}),
@@ -61,7 +61,7 @@ fn host(init: std.process.Init, out: *Io.Writer) !void {
     var bridge: Bridge = .{ .io = io, .gpa = init.gpa, .out = out };
 
     const port = config.port(init.environ_map) catch
-        return fatal(&bridge, "ZATYPOTA_PORT isn't a port number", .{});
+        return fatal(&bridge, "ZATY_PORT isn't a port number", .{});
     const token = config.ensureToken(io, init.arena.allocator(), init.environ_map) catch |err|
         return fatal(&bridge, "couldn't read or create the API token: {t}", .{err});
 
@@ -71,7 +71,7 @@ fn host(init: std.process.Init, out: *Io.Writer) !void {
     // check for another one first.
     if (address.connect(io, .{ .mode = .stream })) |other| {
         other.close(io);
-        return fatal(&bridge, "port {d} is already in use; give this browser its own ZATYPOTA_PORT", .{port});
+        return fatal(&bridge, "port {d} is already in use; give this browser its own ZATY_PORT", .{port});
     } else |_| {}
     var listener = address.listen(io, .{ .reuse_address = true }) catch |err|
         return fatal(&bridge, "couldn't listen on 127.0.0.1:{d}: {t}", .{ port, err });

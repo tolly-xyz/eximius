@@ -4,7 +4,7 @@
  *
  *     // @action send https://example.com/compose
  *
- * and the script defines them with `eximius.actions.send = async (args) => …`.
+ * and the script defines them with `zaty.actions.send = async (args) => …`.
  * Files are read on every call, so edits don't need a reload.
  */
 import { HttpError } from "./errors";

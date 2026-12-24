@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
 const root = resolve(import.meta.dirname, "..");
 const extension = join(root, ".output/chrome-mv3");
 const bin = (name) => join(root, "zig-out/bin", name);
-const dir = mkdtempSync(join(tmpdir(), "eximius-e2e-"));
+const dir = mkdtempSync(join(tmpdir(), "zaty-e2e-"));
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const listen = (server) =>
   new Promise((done) => server.listen(0, "127.0.0.1", () => done(server.address().port)));
@@ -24,7 +24,7 @@ const freePort = async () => {
 
 const port = await freePort();
 const closed = await freePort();
-const env = { ...process.env, ZATYPOTA_CONFIG_DIR: join(dir, "config"), ZATYPOTA_PORT: String(port) };
+const env = { ...process.env, ZATY_CONFIG_DIR: join(dir, "config"), ZATY_PORT: String(port) };
 
 const reports = [];
 const site = createServer(async (req, res) => {
@@ -51,8 +51,8 @@ const site = createServer(async (req, res) => {
 });
 const home = `http://127.0.0.1:${await listen(site)}`;
 
-execFileSync(bin("zatypota"), ["install", "--user-data-dir", join(dir, "profile")], { env });
-const token = execFileSync(bin("zatypota"), ["token"], { env }).toString().trim();
+execFileSync(bin("zaty"), ["install", "--user-data-dir", join(dir, "profile")], { env });
+const token = execFileSync(bin("zaty"), ["token"], { env }).toString().trim();
 
 const start = () => spawn(process.env.BROWSER ?? "chromium", [
   `--user-data-dir=${join(dir, "profile")}`,
@@ -100,10 +100,12 @@ const raw = (...lines) =>
     socket.on("error", () => {});
     socket.on("close", () => done(received));
   });
+// Unique, so that runs with different browsers can overlap.
+const plugin = `e2e-${process.pid}`;
 /** Installs a plugin for the length of a test. */
 async function withPlugin(source, test) {
   const plugins = join(extension, "plugins");
-  const file = join(plugins, "e2e-temporary.js");
+  const file = join(plugins, `${plugin}.js`);
   mkdirSync(plugins, { recursive: true });
   try {
     writeFileSync(file, source);
@@ -193,26 +195,26 @@ const tests = {
   },
 
   async "plugins can be edited without a reload"() {
-    const plugin = (version) => `// @action read ${home}/{page}
-      eximius.actions.read = async ({ page }) => {
-        await eximius.wait({ selector: "h1" });
+    const source = (version) => `// @action read ${home}/{page}
+      zaty.actions.read = async ({ page }) => {
+        await zaty.wait({ selector: "h1" });
         return [${version}, page, document.querySelector("h1").innerText];
       };`;
-    await withPlugin(plugin(1), async (rewrite) => {
-      const read = (args) => api("POST", "/plugins/e2e-temporary/read", args);
+    await withPlugin(source(1), async (rewrite) => {
+      const read = (args) => api("POST", `/plugins/${plugin}/read`, args);
       assert.deepEqual((await read({ page: "a b" })).data, [1, "a b", "Hello /a%20b"]);
-      rewrite(plugin(2));
+      rewrite(source(2));
       assert.deepEqual((await read({ page: "c" })).data, [2, "c", "Hello /c"]);
       assert.equal((await read({})).status, 400);
-      assert.equal((await api("POST", "/plugins/e2e-temporary/nope", {})).status, 404);
+      assert.equal((await api("POST", `/plugins/${plugin}/nope`, {})).status, 404);
     });
   },
 
   async "a plugin that times out is stopped"() {
     const before = (await ok("GET", "/tabs")).length;
     await withPlugin(`// @action hang ${home}/hang
-      eximius.actions.hang = () => new Promise(() => {});`, async () => {
-      assert.equal((await api("POST", "/plugins/e2e-temporary/hang?timeout=1500", {})).status, 504);
+      zaty.actions.hang = () => new Promise(() => {});`, async () => {
+      assert.equal((await api("POST", `/plugins/${plugin}/hang?timeout=1500`, {})).status, 504);
     });
     await sleep(200);
     assert.equal((await ok("GET", "/tabs")).length, before);
@@ -222,13 +224,13 @@ const tests = {
     const before = (await ok("GET", "/tabs")).length;
     const text = "Hello, World! 🕷\n\nüber #tag @name";
     await withPlugin(`// @action send ${home}/observer
-      eximius.actions.send = async ({ text }) => {
-        await eximius.type({ selector: "#editor", text });
-        await eximius.click({ selector: "#send" });
-        while (document.title !== "reported") await eximius.sleep(50);
+      zaty.actions.send = async ({ text }) => {
+        await zaty.type({ selector: "#editor", text });
+        await zaty.click({ selector: "#send" });
+        while (document.title !== "reported") await zaty.sleep(50);
         return "sent";
       };`, async () => {
-      assert.equal(await ok("POST", "/plugins/e2e-temporary/send", { text }), "sent");
+      assert.equal(await ok("POST", `/plugins/${plugin}/send`, { text }), "sent");
     });
     assert.equal(reports.length, 1);
     const [{ text: typed, seen }] = reports;
@@ -251,7 +253,7 @@ const tests = {
   },
 
   async "a second browser can't take over the port"() {
-    const second = spawn(bin("zatypota"), ["chrome-extension://test/"], { env });
+    const second = spawn(bin("zaty"), ["chrome-extension://test/"], { env });
     let output = "";
     second.stdout.on("data", (chunk) => (output += chunk));
     const [code] = await new Promise((done) => second.on("exit", (...args) => done(args)));

@@ -15,7 +15,7 @@ async function inject(tabId: number, injection: object): Promise<any> {
   }
 }
 
-/** Calls `eximius.<path>(args)` in the page's isolated world. */
+/** Calls `zaty.<path>(args)` in the page's isolated world. */
 export async function callPage<T = any>(
   tabId: number,
   path: string[],
@@ -28,7 +28,7 @@ export async function callPage<T = any>(
     args: [path, args],
     func: async (path: string[], args: unknown) => {
       try {
-        let target = (globalThis as any).eximius;
+        let target = (globalThis as any).zaty;
         for (const part of path) target = target?.[part];
         if (typeof target !== "function")
           return { error: `${path.join(".")} isn't defined` };

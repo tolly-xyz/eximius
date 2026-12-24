@@ -1,6 +1,7 @@
 import { cancelAll, handle } from "@/lib/routes";
 import { input, readNetwork } from "@/lib/runs";
 import { actions } from "@/lib/tabs";
+import { connected, disconnected, receive } from "@/lib/traffic";
 
 const HOST = "xyz.tolly.zatypota";
 
@@ -19,8 +20,11 @@ export default defineBackground(() => {
 
     port.onMessage.addListener(async (message) => {
       if (message.fatal) fatal = message.fatal;
-      else if (message.listening) status = { port: message.listening };
-      else {
+      else if (message.traffic) receive(message.traffic);
+      else if (message.listening) {
+        status = { port: message.listening };
+        connected(port, message.listening, message.push);
+      } else {
         const response = await handle(message);
         // The host may have gone away in the meantime.
         if (!response || native !== port) return;
@@ -36,6 +40,7 @@ export default defineBackground(() => {
       const crashed = status.port !== undefined;
       status = { error: fatal ?? chrome.runtime.lastError?.message ?? "zatypota quit" };
       native = undefined;
+      disconnected();
       cancelAll();
       if (crashed) setTimeout(connect, 1000);
     });

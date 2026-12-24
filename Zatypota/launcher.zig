@@ -7,6 +7,7 @@ const cwd = Io.Dir.cwd;
 const fatal = std.process.fatal;
 
 const profiles = @import("profile.zig");
+const traffic = @import("traffic.zig");
 const Client = @import("client.zig").Client;
 const Profile = profiles.Profile;
 
@@ -52,7 +53,17 @@ pub fn open(init: std.process.Init, profile: Profile, conf: profiles.Config) !vo
         "--screen-info={1920x1080}",
         "--window-size=1280,960",
     });
+    const pipe = try makePipe(io, arena, profile);
+    defer if (pipe) |file| file.close(io);
+    if (pipe != null) try argv.appendSlice(arena, &.{
+        try std.fmt.allocPrint(arena, "--log-net-log={s}", .{try profile.path(arena, traffic.pipe_path)}),
+        "--net-log-capture-mode=Everything",
+        // Shows no warning about those flags, which would move the page down.
+        "--test-type",
+    });
     try argv.appendSlice(arena, conf.flags);
+    // Otherwise bodies may still be compressed in the log.
+    if (pipe != null) try argv.append(arena, try disableFeature(arena, "RendererSideContentDecoding", conf.flags));
 
     try profile.saveLaunch(io, arena, .{
         .port = port,
@@ -85,11 +96,40 @@ pub fn open(init: std.process.Init, profile: Profile, conf: profiles.Config) !vo
         const problem: ?[]const u8 = profile.failure(io, arena) orelse
             if (waited > start_timeout_ms) "the extension didn't connect" else null;
         if (problem) |reason| {
+            removePipe(io, arena, profile);
             std.posix.kill(pid, .TERM) catch {};
             fatal("{s}; see `zaty logs {s}`", .{ reason, profile.name });
         }
         try io.sleep(.fromMilliseconds(50), .awake);
     }
+}
+
+/// Makes the pipe that the browser writes its traffic log into. Until we close it,
+/// it has a reader: the browser wouldn't start without one, and neither would the
+/// host, which is the one that reads it.
+fn makePipe(io: Io, arena: Allocator, profile: Profile) !?Io.File {
+    removePipe(io, arena, profile);
+    try cwd().createDirPath(io, try profile.path(arena, traffic.pipe_dir));
+    const path = try profile.path(arena, traffic.pipe_path);
+    const result = std.process.run(arena, io, .{ .argv = &.{ "mkfifo", "-m", "600", path } }) catch null;
+    if (result) |ran| if (ran.term == .exited and ran.term.exited == 0)
+        return try cwd().openFile(io, path, .{ .mode = .read_write });
+    std.log.warn("couldn't create a pipe in {s}, so network traffic can't be recorded", .{profile.dir});
+    return null;
+}
+
+/// If the browser found no reader, it would wait for one forever.
+fn removePipe(io: Io, arena: Allocator, profile: Profile) void {
+    cwd().deleteTree(io, profile.path(arena, traffic.pipe_dir) catch return) catch {};
+    cwd().deleteFile(io, profile.path(arena, traffic.open_pipe_path) catch return) catch {};
+}
+
+/// Chromium only looks at the last list of these.
+fn disableFeature(arena: Allocator, feature: []const u8, flags: []const []const u8) ![]const u8 {
+    const prefix = "--disable-features=";
+    var others: []const u8 = "";
+    for (flags) |flag| others = std.mem.cutPrefix(u8, flag, prefix) orelse others;
+    return std.fmt.allocPrint(arena, prefix ++ "{s}{s}{s}", .{ feature, if (others.len > 0) "," else "", others });
 }
 
 fn waitForExit(io: Io, child: *std.process.Child, exited: *Io.Event) void {
@@ -283,4 +323,14 @@ test deriveKey {
 test majorVersion {
     try std.testing.expectEqualStrings("159", majorVersion("Chromium 159.0.8154.112 \n").?);
     try std.testing.expectEqual(null, majorVersion("Chromium"));
+}
+
+test disableFeature {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("--disable-features=A", try disableFeature(arena.allocator(), "A", &.{"--mute-audio"}));
+    try std.testing.expectEqualStrings(
+        "--disable-features=A,C,D",
+        try disableFeature(arena.allocator(), "A", &.{ "--disable-features=B", "--disable-features=C,D" }),
+    );
 }

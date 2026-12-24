@@ -178,10 +178,20 @@ the way, the last one is an error like the above.
 `network` records nothing until it's started, and then only the types asked for:
 `fetch` (including XHR), `websocket` and `eventsource` by default. The others are
 `document`, `stylesheet`, `image`, `media`, `font`, `script`, `other` and `all`.
-Start it before the page connects, for example by reloading afterwards, because
-the URL of a connection that was already open isn't known. The last 200 responses
-and 1000 messages are kept, and reading them doesn't remove them. Connections made
-by workers aren't covered.
+It covers responses whose request comes after that, and all further messages, also of
+connections that were already open. The last 200 responses and 1000 messages are kept,
+and reading them doesn't remove them. If something can't be recorded, its entry says so
+in `missing`.
+
+Traffic comes from Chromium's own log of it, which `zaty open` turns on. Zaty throws
+away what nobody asked for, and never saves any of it. What a page finds in its memory
+or in its service worker's storage doesn't cross the network, so it isn't recorded. What
+a site's shared and service workers do is recorded for all of its tabs.
+
+If Chromium ever changes that log, or restarts part of itself, recording stops with an
+error, and the rest goes on working. The log needs `mkfifo`, which Linux and macOS
+have. It also needs the flag `--test-type`, or Chromium would show a warning that moves
+pages down. That flag hides its warnings about your own `--` flags too.
 
 ```sh
 zaty network start /api --type fetch,websocket
@@ -192,7 +202,7 @@ zaty network show --after 12   # only what's newer
 zaty network follow /api       # each in full as it comes, until you stop it
 ```
 
-Only the top frame is covered: snapshots and clicks don't reach into iframes.
+Snapshots and clicks only cover the top frame: they don't reach into iframes.
 
 ## What pages can see
 
@@ -214,9 +224,9 @@ What can still give you away:
 - **The browser.** Chromium names itself in its brand list, and is rarer than Chrome.
   `--user-agent` doesn't change that list, so the two would disagree.
 - **Headless graphics**, which may differ from those of a normal window.
-- **Recording network traffic** changes the order of some of a page's events, so a page
-  that checks for this can tell. It's off until you ask for it, with `network` or a
-  plugin that uses it, and leaves nothing behind once it stops.
+- **Small delays.** The extension watches responses like an ad blocker does, and like
+  with those, requests take a bit longer. It always does that, so a page can't tell when
+  you start recording.
 - **`eval --main`** runs among the page's own scripts.
 - **Characters a US keyboard lacks** arrive without key events, as if from an IME.
 

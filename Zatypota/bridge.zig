@@ -5,6 +5,8 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+const Traffic = @import("traffic.zig").Traffic;
+
 const native_endian = @import("builtin").cpu.arch.endian();
 
 /// Chrome kills the connection if a host sends more than this in one message.
@@ -50,9 +52,11 @@ pub const Bridge = struct {
     calls: std.AutoHashMapUnmanaged(u64, *Call) = .empty,
     calls_mutex: Io.Mutex = .init,
     next_id: std.atomic.Value(u64) = .init(1),
+    /// gets what the extension says about traffic
+    traffic: ?*Traffic = null,
 
     pub fn send(b: *Bridge, message: anytype) !void {
-        const text = try std.json.Stringify.valueAlloc(b.gpa, message, .{});
+        const text = try std.json.Stringify.valueAlloc(b.gpa, message, .{ .emit_null_optional_fields = false });
         defer b.gpa.free(text);
         if (text.len > max_outbound) return error.MessageTooLong;
 
@@ -134,6 +138,7 @@ pub const Bridge = struct {
     }
 
     fn deliver(b: *Bridge, text: []const u8) !void {
+        if (b.traffic) |traffic| if (std.mem.startsWith(u8, text, "{\"traffic\":")) return traffic.order(text);
         const parsed = try std.json.parseFromSlice(Response, b.gpa, text, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,

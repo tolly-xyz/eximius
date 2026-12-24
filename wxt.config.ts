@@ -7,7 +7,7 @@ export default defineConfig({
   modules: ["@wxt-dev/module-solid"],
   manifest: {
     // zaty adds a random `key` to each profile's copy, so that no two share an ID.
-    permissions: ["alarms", "debugger", "nativeMessaging", "scripting", "storage", "tabs"],
+    permissions: ["alarms", "debugger", "nativeMessaging", "scripting", "storage", "tabs", "webRequest"],
     host_permissions: ["<all_urls>"],
     // Never add web_accessible_resources: they let sites detect the extension.
   },

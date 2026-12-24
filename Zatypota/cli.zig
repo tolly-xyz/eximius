@@ -589,6 +589,7 @@ const Entry = struct {
     size: u64 = 0,
     binary: bool = false,
     preview: []const u8 = "",
+    missing: ?[]const u8 = null,
     body: ?[]const u8 = null,
     base64: bool = false,
 };
@@ -619,7 +620,7 @@ fn printSummary(c: *Cli, entry: Entry) !void {
     try c.out.print("{s} {d}  ", .{ entry.method orelse "", entry.status orelse 0 });
     try c.out.print("{s}  {d} B  ", .{ entry.url, entry.size });
     if (entry.event) |event| try c.out.print("{s}: ", .{event});
-    try c.out.print("{s}\n", .{if (entry.binary) "(binary)" else entry.preview});
+    try c.out.print("{s}\n", .{if (entry.missing) |why| why else if (entry.binary) "(binary)" else entry.preview});
 }
 
 /// Only the body, so that it can be piped to something that understands it.

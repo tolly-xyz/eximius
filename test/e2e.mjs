@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { constants, createDeflateRaw } from "node:zlib";
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
@@ -69,6 +70,28 @@ const site = createServer(async (req, res) => {
       socket.onopen = () => socket.send("from page");
       socket.onmessage = ({ data }) => { if (data === "last") document.title = "done"; };
     </script>`);
+  if (req.url === "/long") return res.end("é".repeat(1_500_000));
+  if (req.url === "/child") return res.end(`<script>parent.postMessage("hi", "*")</script>`);
+  if (req.url === "/frames") // which comes first, a frame's message or its load event?
+    return res.end(`<body><script>(async () => {
+      fetch("/long");
+      new WebSocket("ws://" + location.host + "/packed");
+      window.early = 0;
+      for (let i = 0; i < 40; i++) {
+        const frame = document.createElement("iframe");
+        let seen = "";
+        await new Promise((done) => {
+          const add = (what) => { seen += what; if (seen.length === 2) done(); };
+          onmessage = () => add("m");
+          frame.onload = () => add("l");
+          frame.src = "/child";
+          document.body.append(frame);
+        });
+        early += seen === "ml";
+        frame.remove();
+      }
+      document.title = "done";
+    })()</script>`);
   if (req.url === "/troubled") // it has errors of its own, and would notice others
     return res.end(`<title>fine</title><button id=slow onclick="setTimeout(() =>
         fetch('/report', { method: 'POST', body: '&quot;sent late&quot;' }), 1500)">Send</button>
@@ -98,17 +121,31 @@ const site = createServer(async (req, res) => {
     <input type=file aria-label=File onchange="this.files[0].text().then((t) => (document.title = event.isTrusted + ' ' + t))"><p hidden>secret</p>
     <script>const pageVariable = 7</script><div style="height: 5000px">`);
 });
-// Just enough of a WebSocket server. /socket?N sends N numbered messages.
+// Just enough of a WebSocket server. /socket?N sends N numbered messages, and
+// /packed sends compressed ones that refer to each other.
 site.on("upgrade", (req, socket) => {
   const accept = createHash("sha1")
     .update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
-  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${
+    req.url === "/packed" ? "Sec-WebSocket-Extensions: permessage-deflate\r\n" : ""}\r\n`);
+  socket.on("error", () => {});
+  if (req.url === "/packed") {
+    const packer = createDeflateRaw();
+    packer.on("data", (data) => {
+      const end = data.length - 4; // which always is an empty block
+      socket.write(Buffer.concat([Buffer.from([0xc1, end]), data.subarray(0, end)]));
+    });
+    const text = "the same text again and again";
+    return packer.write(text, () => packer.flush(constants.Z_SYNC_FLUSH, () => {
+      packer.write(text);
+      packer.flush(constants.Z_SYNC_FLUSH);
+    }));
+  }
   const send = (opcode, data) => socket.write(Buffer.from([0x80 | opcode, data.length, ...Buffer.from(data)]));
   const count = Number(req.url.split("?")[1] ?? 0);
   for (let i = 0; i < count; i++) send(1, `n${i}`);
   send(2, [0, 255]);
   send(1, "last");
-  socket.on("error", () => {});
 });
 const home = `http://127.0.0.1:${await listen(site)}`;
 
@@ -319,20 +356,19 @@ const tests = {
     };
     const sockets = follow("/socket");
     const all = follow("--type", "all");
-    // This connection was open before, so nobody knows whether it matches.
+    // This connection was open before.
     await until("both to start", async () => {
       await zaty("eval", "socket.send('early')", "--main");
-      return sockets.err && all.out;
+      return sockets.out && all.out;
     });
-    assert.match(sockets.err, /already open.*reload/);
-    assert.equal(sockets.out, "");
+    const url = `${home.replace("http:", "ws:")}/socket`;
+    assert.deepEqual(JSON.parse(sockets.out.split("\n")[0]), { type: "websocket", url, direction: "sent", body: "early" });
     await zaty("network", "start", "data.json");
     await zaty("reload");
     await zaty("eval", "fetch('/data.json').then((r) => r.text())", "--main");
-    await until("all of it", () => all.out.includes("data.json") && sockets.out.split("\n").length > 3);
+    await until("all of it", () => all.out.includes("data.json") && sockets.out.includes('"last"'));
     sockets.stop();
-    const url = `${home.replace("http:", "ws:")}/socket`;
-    assert.deepEqual(sockets.out.trim().split("\n").sort().map((line) => JSON.parse(line)), [
+    assert.deepEqual(sockets.out.trim().split("\n").filter((line) => !line.includes("early")).sort().map((line) => JSON.parse(line)), [
       { type: "websocket", url, direction: "received", body: "AP8=", base64: true },
       { type: "websocket", url, direction: "received", body: "last" },
       { type: "websocket", url, direction: "sent", body: "from page" },
@@ -348,6 +384,24 @@ const tests = {
     await assert.rejects(zaty("network", "follow", "--type", "nope"), /unknown type nope/);
     const limited = await shell('"$zaty" network follow --timeout 300');
     assert.deepEqual(limited, { code: 124, out: "", err: "error: timed out" });
+    await zaty("close-tab");
+  },
+
+  async "recording misses nothing, and the page doesn't notice"() {
+    await zaty("goto", home);
+    await zaty("network", "start");
+    await zaty("goto", `${home}/frames`);
+    await until("all frames", async () => (await ok("GET", "/tabs/current")).title === "done");
+    const { entries } = await ok("GET", "/tabs/current/network");
+    const [long, ...others] = entries.filter(({ type }) => type === "fetch");
+    assert.deepEqual([long.size, others], [3_000_000, []]);
+    assert.equal((await ok("GET", `/tabs/current/network?id=${long.id}`)).body, "é".repeat(1_500_000));
+    assert.deepEqual(entries.filter(({ type }) => type === "websocket").map(({ preview }) => preview),
+      ["the same text again and again", "the same text again and again"]);
+    // With the debugger's network events, it would be all of them.
+    const early = await ok("POST", "/tabs/current/eval", { expression: "early", world: "main" });
+    assert.ok(early < 20, `${early} of 40 messages came before their frame had loaded`);
+    await zaty("network", "stop");
     await zaty("close-tab");
   },
 

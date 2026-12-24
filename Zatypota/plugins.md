@@ -77,7 +77,8 @@ Everything that scripts in a page can, and:
 - `zaty.network()`, for `for await`: what the `@network` line asks for, since the action's
   own tab opened, or since it started in another one. Each has a `type`, `url` and `body`,
   and either `status` and `method`, or a `direction` (`received` or `sent`). A binary
-  body has `base64: true`.
+  body has `base64: true`. One that couldn't be recorded has a `missing` instead, which
+  says why.
 - `zaty.find({ target })`, `zaty.text({ target })` and `zaty.snapshot({ target })`, for an
   element, its text and its outline.
 - `chrome.storage.local`, to remember something between runs. All plugins share it, so
@@ -107,7 +108,5 @@ and those that yield have as long as they need, unless `--timeout` says otherwis
   `localStorage`.
 - `fetch` looks like the site's own requests to its server, cookies included, and the
   page doesn't see it. Unusual requests still stand out.
-- `@network` changes the order of some of the page's events while the action runs, so a
-  page that checks for this can tell. Leave it out if reading the page will do.
 
 Plugins have the extension's access to every site, so only add ones that you trust.

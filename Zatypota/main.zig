@@ -3,6 +3,7 @@ const Io = std.Io;
 
 const Bridge = @import("bridge.zig").Bridge;
 const Server = @import("server.zig").Server;
+const traffic = @import("traffic.zig");
 const profiles = @import("profile.zig");
 const launcher = @import("launcher.zig");
 const cli = @import("cli.zig");
@@ -32,6 +33,15 @@ fn host(init: std.process.Init) !void {
         .dirs = undefined, // the browser may have a different HOME, so use saved paths
         .dir = dir,
     };
+    // Before anything that can fail, as the browser may be waiting for it.
+    var log: traffic.Traffic = try .init(io, init.gpa, &bridge);
+    if (traffic.Traffic.open(io, arena, profile)) |file| {
+        _ = try io.concurrent(traffic.Traffic.run, .{ &log, profile, file });
+    } else |err| {
+        std.log.warn("couldn't open the browser's traffic log: {t}", .{err});
+        log.problem = traffic.broken;
+    }
+    bridge.traffic = &log;
     const launch = profile.launch(io, arena) catch |err| return fail(&bridge, profile, "couldn't read launch.json: {t}", .{err});
     const token = profile.token(io, arena) catch |err| return fail(&bridge, profile, "couldn't read the token: {t}", .{err});
 
@@ -42,13 +52,14 @@ fn host(init: std.process.Init) !void {
     const address: Io.net.IpAddress = .{ .ip4 = .loopback(launch.port) };
     var listener = address.listen(io, .{ .reuse_address = true }) catch |err|
         return fail(&bridge, profile, "couldn't listen on 127.0.0.1:{d}: {t}", .{ launch.port, err });
-    try bridge.send(.{ .listening = launch.port });
+    try bridge.send(.{ .listening = launch.port, .push = &log.push_path });
     std.log.info("listening on 127.0.0.1:{d}", .{launch.port});
 
     var server: Server = .{
         .io = io,
         .gpa = init.gpa,
         .bridge = &bridge,
+        .traffic = &log,
         .token = token,
         .plugins = launch.plugins,
         .extension_plugins = try profile.path(arena, "extension/plugins"),
@@ -78,4 +89,6 @@ test {
     _ = @import("plugins.zig");
     _ = @import("profile.zig");
     _ = @import("server.zig");
+    _ = @import("traffic.zig");
+    _ = @import("websocket.zig");
 }

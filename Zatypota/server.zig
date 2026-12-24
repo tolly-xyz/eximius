@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 
 const plugins = @import("plugins.zig");
 const profile = @import("profile.zig");
+const Traffic = @import("traffic.zig").Traffic;
 const Bridge = @import("bridge.zig").Bridge;
 const Call = @import("bridge.zig").Call;
 const version = @import("build_options").version;
@@ -26,6 +27,7 @@ pub const Server = struct {
     io: Io,
     gpa: Allocator,
     bridge: *Bridge,
+    traffic: *Traffic,
     token: profile.Token,
     /// where the user keeps plugins, and where the extension reads them
     plugins: []const u8,
@@ -68,6 +70,9 @@ pub const Server = struct {
     }
 
     fn handle(s: *Server, arena: Allocator, request: *std.http.Server.Request, connection: *Io.Reader) !void {
+        // Our own extension. Its requests look like those of a page, but no page
+        // knows this path.
+        if (std.mem.eql(u8, request.head.target, &s.traffic.push_path)) return s.push(request);
         switch (authorize(request, &s.token)) {
             .ok => {},
             // Web pages can probe localhost. Say nothing, so that they can't
@@ -145,6 +150,25 @@ pub const Server = struct {
             .status = @fromBackingInt(@intCast(reply.status)),
             .extra_headers = &.{.{ .name = "content-type", .value = reply.type }},
         });
+    }
+
+    /// See `Traffic.push`.
+    fn push(s: *Server, request: *std.http.Server.Request) !void {
+        var buffer: [64]u8 = undefined;
+        request.head.keep_alive = false;
+        var out = try request.respondStreaming(&buffer, .{
+            .respond_options = .{
+                // Without these, Chromium waits for more, to find out what it is.
+                .extra_headers = &.{
+                    .{ .name = "content-type", .value = "application/octet-stream" },
+                    .{ .name = "x-content-type-options", .value = "nosniff" },
+                    .{ .name = "cache-control", .value = "no-store" },
+                },
+                .keep_alive = false,
+            },
+        });
+        try out.flush();
+        s.traffic.push(&out) catch return error.Dropped;
     }
 
     /// Passes on one part after another. Asking for the next one only when the

@@ -75,6 +75,7 @@ test {
     _ = @import("bridge.zig");
     _ = @import("cli.zig");
     _ = @import("launcher.zig");
+    _ = @import("plugins.zig");
     _ = @import("profile.zig");
     _ = @import("server.zig");
 }

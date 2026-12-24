@@ -9,6 +9,8 @@ const attached = new Map<number, Promise<void>>();
 
 export type Dialog = { type: string; message: string; defaultPrompt?: string };
 const dialogs = new Map<number, Dialog>();
+/** Tabs that are closing, so their pages needn't ask whether anyone wants to leave. */
+export const closing = new Set<number>();
 const dialogListeners = new Set<(tabId: number) => void>();
 
 chrome.debugger.onDetach.addListener(({ tabId }) => {
@@ -21,6 +23,8 @@ chrome.debugger.onEvent.addListener(({ tabId }, event, params: any) => {
   if (tabId === undefined) return;
   if (event === "Page.javascriptDialogOpening") {
     const { type, message, defaultPrompt } = params;
+    if (type === "beforeunload" && closing.has(tabId))
+      return void cdp(tabId, "Page.handleJavaScriptDialog", { accept: true }).catch(() => {});
     dialogs.set(tabId, { type, message, defaultPrompt: defaultPrompt || undefined });
     for (const listener of dialogListeners) listener(tabId);
   } else if (event === "Page.javascriptDialogClosed") dialogs.delete(tabId);

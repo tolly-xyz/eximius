@@ -94,29 +94,38 @@ which `zaty logs` prints. It has the path of each request, but not the content.
 ## Plugins
 
 A plugin is a JavaScript file in `~/.config/zatypota/plugins` that turns a site's
-steps into one action. Edits take effect on the next call.
+steps into one action:
 
 ```js
-// @action title https://example.com/{page}
-
-zaty.actions.title = async ({ page }) => {
+// @action title https://example.com/{page}  Prints a page's heading.
+zaty.actions.title = async () => {
   await zaty.wait({ selector: "h1" });
-  return { page, title: document.querySelector("h1").innerText };
+  return document.querySelector("h1").innerText;
 };
 ```
 
-`zaty run example title page=about` opens the URL in a new tab, runs the function,
-closes the tab and prints the result. Plugins can use the DOM and:
-
-- `zaty.click`, `hover`, `type`, `press`, `select`, `scroll`, `wait`, which take the
-  same arguments as over HTTP
-- `zaty.find`, `text`, `snapshot`, `sleep`
-- `chrome.storage.local`, which lasts between runs and which pages can't see. All
-  plugins share it, so put the plugin's name in the keys. The page's own
-  `localStorage` is visible to the site.
+`zaty run example title page=about` opens the address in a tab of its own, runs the
+function there, prints the result and closes the tab. `zaty run` lists what your
+plugins can do. They can also work in a tab that's already open, or go on and print
+things as they happen: [Writing plugins](Zatypota/plugins.md) has the details, and
+`zaty run --help` prints them.
 
 Plugins run with the extension's access, so only add ones you trust. Site-specific
 code belongs in its own repo, not this one.
+
+## Following along
+
+`zaty network follow` and some plugins' actions go on until you stop them. They're
+ordinary programs, so `&`, `nohup`, `timeout` and `head` work as usual:
+
+```sh
+zaty network follow /socket --type websocket > messages.jsonl &
+zaty run chat listen room=17 | head -n 1    # wait for the next message
+```
+
+Results go to stdout, one JSON value per line, and everything else to stderr. Like all
+commands, they exit with 124 if the time was up, and with 1 after any other error, such
+as the tab or the browser closing.
 
 ## HTTP API
 
@@ -128,7 +137,7 @@ curl -H "Authorization: Bearer $ZATY_TOKEN" $ZATY_URL/tabs
 ```
 
 or leave both to `zaty call GET /tabs`. Bodies are JSON objects, and errors look
-like `{"error": "…"}`. Add `?timeout=MS` to any request (default 30000).
+like `{"error": "…", "status": 404}`. Add `?timeout=MS` to any request (default 30000).
 
 `ID` is a tab's number, or `current`. A `target` is a ref or a CSS selector.
 
@@ -155,9 +164,16 @@ like `{"error": "…"}`. Add `?timeout=MS` to any request (default 30000).
 | `POST /tabs/ID/eval` | `expression`; `world`: `isolated` or `main` |
 | `POST /tabs/ID/network` | starts recording; `match`: part of a URL, `types`: a list |
 | `GET /tabs/ID/network` | lists what was recorded; `?after=N` for newer, `?id=N` for one in full |
+| `GET /tabs/ID/network?follow` | everything in full as it comes, recorded separately; `&match=`, `&types=a,b` |
 | `DELETE /tabs/ID/network` | stops recording |
 | `POST /tabs/ID/detach` | lets go of the tab |
-| `POST /plugins/NAME/ACTION` | the action's arguments; `?keep` leaves its tab open |
+| `GET /plugins` | what the plugins can do |
+| `POST /plugins/NAME/ACTION` | the action's arguments; `?tab=ID` for a certain tab, `?log` for what it logs |
+
+`?follow`, `?log` and actions that yield are answered in `application/x-ndjson`, for as
+long as you stay connected and without a time limit unless you set one. Each line is a
+`{"value": …}` or `{"log": "…"}`, or empty as a sign of life. If something goes wrong on
+the way, the last one is an error like the above.
 
 `network` records nothing until it's started, and then only the types asked for:
 `fetch` (including XHR), `websocket` and `eventsource` by default. The others are
@@ -173,6 +189,7 @@ zaty reload
 zaty network show              # one line each, with a number
 zaty network show 12           # the whole body of number 12
 zaty network show --after 12   # only what's newer
+zaty network follow /api       # each in full as it comes, until you stop it
 ```
 
 Only the top frame is covered: snapshots and clicks don't reach into iframes.
@@ -197,6 +214,9 @@ What can still give you away:
 - **The browser.** Chromium names itself in its brand list, and is rarer than Chrome.
   `--user-agent` doesn't change that list, so the two would disagree.
 - **Headless graphics**, which may differ from those of a normal window.
+- **Recording network traffic** changes the order of some of a page's events, so a page
+  that checks for this can tell. It's off until you ask for it, with `network` or a
+  plugin that uses it, and leaves nothing behind once it stops.
 - **`eval --main`** runs among the page's own scripts.
 - **Characters a US keyboard lacks** arrive without key events, as if from an IME.
 
@@ -213,5 +233,5 @@ bun run check                    # types and unit tests
 bun run test:e2e                 # drives a real browser; HEADLESS=1 needs no display
 ```
 
-`nix develop` has everything these need. `zig build` embeds the extension from `.output/`, so run `bun run build:extension`
-after changing it.
+`nix develop` has everything these need. `zig build` embeds the extension from
+`.output/`, so run `bun run build:extension` after changing it.

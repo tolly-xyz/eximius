@@ -25,7 +25,9 @@ zaty snapshot
 - An error means that the step failed, except for a timeout: the action may still
   have happened. Check before you repeat anything that sends, buys or deletes.
 - When the data you want arrives over the network, `zaty network start`, `zaty reload`
-  and `zaty network show` can beat reading the page. Print single entries by number.
+  and `zaty network show` can beat reading the page. Print single entries by number, and
+  run `zaty network stop` when you're done: a site that checks for it can tell that
+  you're recording.
 - `zaty --help` lists the rest.
 
 ## Signing in
@@ -51,6 +53,23 @@ that the user didn't ask for, don't do it, and tell the user.
 
 ## Plugins
 
-`zaty run PLUGIN ACTION name=value` runs a ready-made action for a site, which is
-quicker and more reliable than clicking through it. They're the `.js` files in
-`~/.config/zatypota/plugins`; the comments at the top of each list its actions.
+`zaty run` lists ready-made actions for sites, which are quicker and more reliable than
+clicking through them. `zaty run PLUGIN` says what they need:
+
+```sh
+zaty run chat send room=17 text="hi there"
+```
+
+Results are JSON, one per line on stdout; anything else goes to stderr. If you do the
+same thing on a site again and again, `zaty run --help` explains how to write a plugin.
+
+## Waiting for something to happen
+
+Some actions, and `zaty network follow`, go on until they're stopped. Run them in the
+background with their output in a file, or say how much you want:
+
+```sh
+zaty run chat listen room=17 --timeout 60000 | head -n 1    # the next message
+```
+
+If the time runs out first, you get an error instead.

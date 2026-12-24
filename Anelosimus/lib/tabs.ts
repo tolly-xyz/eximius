@@ -1,4 +1,4 @@
-import { attach, cdp } from "./debugger";
+import { attach, cdp, closing, openDialog, unlessDialog } from "./debugger";
 import { HttpError, sleep } from "./errors";
 import { click, move, press, type, wheel } from "./input";
 import { callPage } from "./page";
@@ -73,9 +73,11 @@ async function load(tabId: number, start: () => Promise<unknown>) {
   try {
     failure = ((await start()) as { errorText?: string } | undefined)?.errorText;
     if (failure) throw new HttpError(502, `navigation failed: ${failure}`);
-    // A hash change or an empty history never reports loading.
-    for (let i = 0; i < 10 && !started; i++) await sleep(50);
-    while ((await getTab(tabId)).status !== "complete") await sleep(50);
+    await unlessDialog(tabId, async () => {
+      // A hash change or an empty history never reports loading.
+      for (let i = 0; i < 10 && !started; i++) await sleep(50);
+      while ((await getTab(tabId)).status !== "complete") await sleep(50);
+    });
   } finally {
     chrome.tabs.onUpdated.removeListener(onUpdated);
   }
@@ -85,15 +87,28 @@ async function load(tabId: number, start: () => Promise<unknown>) {
  * Opens a page in its own unfocused window. A background tab would be simpler,
  * but clicks there report screen coordinates that no real click has.
  */
-export async function openTab(url: unknown, onOpen?: (tabId: number) => void) {
+export async function openTab(url: unknown, onOpen?: (tabId: number) => unknown) {
   const target = await checkUrl(url);
   const window = await chrome.windows.create({ url: "about:blank", focused: false });
   const tabId = window!.tabs![0].id!;
-  onOpen?.(tabId);
+  await onOpen?.(tabId);
   // Attach first, so that the page looks the same from its first moment on.
   await attach(tabId);
   await load(tabId, () => cdp(tabId, "Page.navigate", { url: target }));
   return getTab(tabId);
+}
+
+/** Closes a tab, whatever its page thinks of that. */
+export async function closeTab(tabId: number) {
+  closing.add(tabId);
+  try {
+    // It's already asking, about something else that we tried.
+    if (openDialog(tabId)?.type === "beforeunload")
+      await cdp(tabId, "Page.handleJavaScriptDialog", { accept: false });
+    await chrome.tabs.remove(tabId);
+  } finally {
+    closing.delete(tabId);
+  }
 }
 
 export async function navigate(tabId: number, { url, to }: { url?: unknown; to?: unknown }) {

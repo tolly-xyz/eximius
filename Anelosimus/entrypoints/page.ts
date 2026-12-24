@@ -2,6 +2,8 @@
  * Runs in the page's isolated world, where the page's scripts can't see it. It
  * must not touch the DOM: any attribute or element it added would be visible.
  */
+import { unlessAborted } from "@/lib/errors";
+
 export default defineUnlistedScript(() => {
   const scope = globalThis as any;
   if (scope.zaty) return;
@@ -181,7 +183,7 @@ export default defineUnlistedScript(() => {
       .join("\n");
   }
 
-  function text(target: Target): string {
+  function text(target: Target = {}): string {
     const element = target.target ? find(target) : document.body;
     return (element as HTMLElement).innerText ?? element.textContent ?? "";
   }
@@ -268,37 +270,145 @@ export default defineUnlistedScript(() => {
 
   type Condition = { selector?: string; text?: string; url?: string; gone?: boolean; timeout?: number };
 
-  /** Resolves once every given condition holds. */
-  async function wait(condition: Condition): Promise<void> {
-    const { selector, text, url, gone, timeout = 30_000 } = condition;
-    if (!selector && !text && !url) throw new Error("selector, text or url is required");
-    const met = () => {
-      const present =
-        (!selector || [...document.querySelectorAll(selector)].some(visible)) &&
-        (!text || document.body?.innerText.includes(text)) &&
-        (!url || location.href.includes(url));
-      return gone ? !present : present;
+  /**
+   * Whatever takes time, tied to the run it's for: once that's over, all of it
+   * throws. A tab can outlive its runs, so nothing else would stop them.
+   */
+  function tiedTo(
+    signal: AbortSignal,
+    who?: { run: string; live: boolean },
+    unfinished = new Set<Error>(),
+  ) {
+    // Errors are made before any waiting, while the stack still says who called.
+
+    const sleep = (ms: number) =>
+      unlessAborted(signal, new Promise<void>((resolve) => setTimeout(resolve, ms)));
+
+    /** Resolves once every given condition holds. */
+    async function wait(condition: Condition): Promise<void> {
+      const { selector, text, url, gone, timeout = 30_000 } = condition;
+      if (!selector && !text && !url) throw new Error("selector, text or url is required");
+      const met = () => {
+        const present =
+          (!selector || [...document.querySelectorAll(selector)].some(visible)) &&
+          (!text || document.body?.innerText.includes(text)) &&
+          (!url || location.href.includes(url));
+        return gone ? !present : present;
+      };
+      const late = new Error(
+        `timed out waiting for ${gone ? "the absence of " : ""}${selector ?? text ?? url}`,
+      );
+      const deadline = Date.now() + timeout;
+      while (!met()) {
+        if (Date.now() > deadline) throw late;
+        await sleep(100);
+      }
+    }
+
+    // Real input has to come from the debugger, which only the background has.
+    const ask = (op: string) => async (args: object) => {
+      signal.throwIfAborted();
+      const failure = new Error();
+      const reply = await unlessAborted(signal, chrome.runtime.sendMessage({ op, args, who }));
+      if (reply.error) throw Object.assign(failure, { message: reply.error });
+      return reply.value;
     };
-    const deadline = Date.now() + timeout;
-    while (!met()) {
-      if (Date.now() > deadline)
-        throw new Error(`timed out waiting for ${gone ? "the absence of " : ""}${selector ?? text ?? url}`);
-      await sleep(100);
+    // There's only one mouse and one keyboard, so two at once can only be a mistake.
+    const act = (op: string) => async (args: object) => {
+      for (const forgotten of unfinished) throw forgotten;
+      const forgotten = new Error(`zaty.${op} needs an await in front of it`);
+      unfinished.add(forgotten);
+      return ask(op)(args).finally(() => unfinished.delete(forgotten));
+    };
+
+    /**
+     * What an action's `@network` line asks for, from the start of the recording
+     * and without end.
+     */
+    async function* network() {
+      for (let after = 0; ; ) {
+        const { entries, last } = await ask("network")({ after });
+        yield* entries;
+        after = last;
+      }
+    }
+
+    /**
+     * The elements that match, now and as they appear, without end. The key says
+     * which are the same: pages often replace an element with a copy. One without
+     * a key yet is left for later.
+     */
+    async function* added(selector: string, key: (element: Element) => unknown) {
+      if (typeof key !== "function")
+        throw new Error("zaty.added needs a key, such as (el) => el.dataset.id");
+      const seen = new Set<unknown>();
+      for (;;) {
+        for (const element of document.querySelectorAll(selector)) {
+          const id = key(element);
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          yield element;
+        }
+        await sleep(100);
+      }
+    }
+
+    return {
+      sleep,
+      wait,
+      network,
+      added,
+      click: act("click"),
+      hover: act("hover"),
+      type: act("type"),
+      press: act("press"),
+      select: act("select"),
+      scroll: act("scroll"),
+    };
+  }
+
+  /** An error in one line, with the line of the plugin it comes from. */
+  function explain(error: any): string {
+    const [, name, line] = /\/plugins\/([\w-]+)\.js:(\d+)/.exec(error?.stack) ?? [];
+    const text = String(error).replace(/^Error: /, "");
+    return name ? `${name}.js:${Number(line) - 1}: ${text}` : text; // plugins are wrapped in a line
+  }
+
+  /** What a plugin logs, as text. It mustn't run any of the page's code. */
+  function show(value: unknown): string {
+    if (typeof value === "string") return value;
+    if (value instanceof Error) return explain(value);
+    if (value instanceof Element)
+      return `<${[value.localName, ...[...value.attributes].map((a) => `${a.name}="${a.value}"`)].join(" ")}>`;
+    try {
+      return JSON.stringify(value) ?? String(value);
+    } catch {
+      return String(value);
     }
   }
 
-  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+  // Where plugins put themselves, and what went wrong if they couldn't.
+  scope.zatyPlugins = {};
+  /** What anything that an action leaves behind fails with. */
+  const over = new Error("the action is over");
+  /** The actions that are running, for errors that nothing in them catches. */
+  const runs = new Set<{ plugin: string; fail: (error: unknown) => void }>();
+  addEventListener("error", ({ filename, lineno, error }) => {
+    const [, name] = filename.match(/^chrome-extension:.*\/plugins\/([\w-]+)\.js$/) ?? [];
+    if (name && error instanceof SyntaxError && !/\n +at /.test(error.stack ?? "")) // so it's the file's
+      scope.zatyPlugins[name] = `${name}.js:${lineno - 1}: ${error}`;
+    else uncaught(error);
+  });
+  addEventListener("unhandledrejection", ({ reason }) => uncaught(reason));
 
-  // Real input has to come from the debugger, which only the background has.
-  const ask = (op: string) => async (args: object) => {
-    const reply = await chrome.runtime.sendMessage({ op, args });
-    if (reply.error) throw new Error(reply.error);
-    return reply.value;
-  };
+  /** Ends the action it comes from, like it would end a program. */
+  function uncaught(error: any) {
+    if (error === over) return;
+    const culprits = [...runs].filter(({ plugin }) => error?.stack?.includes(`/plugins/${plugin}.js:`));
+    for (const run of culprits.length ? culprits : runs) run.fail(error);
+  }
 
   scope.zaty = {
-    /** Plugins add their actions here. */
-    actions: {},
     find,
     snapshot,
     text,
@@ -307,13 +417,11 @@ export default defineUnlistedScript(() => {
     selectContent,
     selectSteps,
     filePath,
-    wait,
-    sleep,
-    click: ask("click"),
-    hover: ask("hover"),
-    type: ask("type"),
-    press: ask("press"),
-    select: ask("select"),
-    scroll: ask("scroll"),
+    tiedTo,
+    explain,
+    show,
+    over,
+    runs,
+    ...tiedTo(new AbortController().signal),
   };
 });

@@ -27,11 +27,18 @@ pub const Response = struct {
     type: []const u8 = "application/json",
     body: []const u8 = "",
     base64: bool = false,
+    /// whether `next` would get more of the same reply
+    more: bool = false,
 };
+pub const Reply = std.json.Parsed(Response);
 
-const Pending = struct {
-    done: Io.Event = .unset,
-    response: ?std.json.Parsed(Response) = null,
+/// A request that's being answered.
+pub const Call = struct {
+    id: u64 = 0,
+    /// set when there's a reply, or nobody left to give it to
+    wake: Io.Event = .unset,
+    reply: ?Reply = null,
+    client_gone: bool = false,
 };
 
 pub const Bridge = struct {
@@ -39,8 +46,9 @@ pub const Bridge = struct {
     gpa: Allocator,
     out: *Io.Writer,
     out_mutex: Io.Mutex = .init,
-    pending: std.AutoHashMapUnmanaged(u64, *Pending) = .empty,
-    pending_mutex: Io.Mutex = .init,
+    /// everything the extension still has something to say about
+    calls: std.AutoHashMapUnmanaged(u64, *Call) = .empty,
+    calls_mutex: Io.Mutex = .init,
     next_id: std.atomic.Value(u64) = .init(1),
 
     pub fn send(b: *Bridge, message: anytype) !void {
@@ -55,39 +63,59 @@ pub const Bridge = struct {
         try b.out.flush();
     }
 
-    /// Sends a request to the extension and waits for its reply. The caller
-    /// owns the result.
-    pub fn call(b: *Bridge, request: Request, wait: Io.Duration) !std.json.Parsed(Response) {
-        const id = b.next_id.fetchAdd(1, .monotonic);
-        var pending: Pending = .{};
+    /// Sends a request to the extension. `finish` has to follow.
+    pub fn start(b: *Bridge, call: *Call, request: Request) !void {
+        call.* = .{ .id = b.next_id.fetchAdd(1, .monotonic) };
         {
-            b.pending_mutex.lockUncancelable(b.io);
-            defer b.pending_mutex.unlock(b.io);
-            try b.pending.put(b.gpa, id, &pending);
+            b.calls_mutex.lockUncancelable(b.io);
+            defer b.calls_mutex.unlock(b.io);
+            try b.calls.put(b.gpa, call.id, call);
         }
-
-        b.send(.{
-            .id = id,
+        errdefer _ = b.forget(call);
+        try b.send(.{
+            .id = call.id,
             .method = request.method,
             .target = request.target,
             .body = request.body,
             .timeout = request.timeout,
-        }) catch |err| {
-            _ = b.forget(id);
-            return err;
-        };
-
-        pending.done.waitTimeout(b.io, .{ .duration = .{ .raw = wait, .clock = .awake } }) catch |err| {
-            // If the entry is already gone, the reply landed as we gave up.
-            if (b.forget(id)) return err;
-        };
-        return pending.response.?;
+        });
     }
 
-    fn forget(b: *Bridge, id: u64) bool {
-        b.pending_mutex.lockUncancelable(b.io);
-        defer b.pending_mutex.unlock(b.io);
-        return b.pending.remove(id);
+    /// After a reply with `more`, asks for the next part.
+    pub fn next(b: *Bridge, call: *Call) !void {
+        try b.send(.{ .id = call.id, .next = true });
+    }
+
+    /// Waits for what `start` or `next` asked for. The caller owns it. After a
+    /// timeout, it can be called again.
+    pub fn receive(b: *Bridge, call: *Call, wait: Io.Duration) !Reply {
+        try call.wake.waitTimeout(b.io, .{ .duration = .{ .raw = wait, .clock = .awake } });
+        b.calls_mutex.lockUncancelable(b.io);
+        defer b.calls_mutex.unlock(b.io);
+        if (call.client_gone) return error.ClientGone;
+        defer call.reply = null;
+        call.wake.reset();
+        return call.reply.?;
+    }
+
+    /// Makes `receive` fail, because there's nobody left to answer.
+    pub fn clientGone(b: *Bridge, call: *Call) void {
+        b.calls_mutex.lockUncancelable(b.io);
+        defer b.calls_mutex.unlock(b.io);
+        call.client_gone = true;
+        call.wake.set(b.io);
+    }
+
+    /// If the extension isn't done yet, this stops it.
+    pub fn finish(b: *Bridge, call: *Call) void {
+        if (b.forget(call)) b.send(.{ .id = call.id, .cancel = true }) catch {};
+        if (call.reply) |reply| reply.deinit();
+    }
+
+    fn forget(b: *Bridge, call: *Call) bool {
+        b.calls_mutex.lockUncancelable(b.io);
+        defer b.calls_mutex.unlock(b.io);
+        return b.calls.remove(call.id);
     }
 
     /// Delivers replies until the browser closes the pipe.
@@ -112,12 +140,14 @@ pub const Bridge = struct {
         });
         errdefer parsed.deinit();
 
-        // `pending` lives on the caller's stack, so stay locked until it's set.
-        b.pending_mutex.lockUncancelable(b.io);
-        defer b.pending_mutex.unlock(b.io);
-        const entry = b.pending.fetchRemove(parsed.value.id) orelse return error.NobodyWaiting;
-        entry.value.response = parsed;
-        entry.value.done.set(b.io);
+        // The call lives on another task's stack, so stay locked while using it.
+        b.calls_mutex.lockUncancelable(b.io);
+        defer b.calls_mutex.unlock(b.io);
+        const call = b.calls.get(parsed.value.id) orelse return error.NobodyWaiting;
+        if (call.reply != null) return error.NobodyAsked;
+        call.reply = parsed;
+        if (!parsed.value.more) _ = b.calls.remove(call.id);
+        call.wake.set(b.io);
     }
 };
 
@@ -127,38 +157,34 @@ fn frame(comptime text: []const u8) [4 + text.len]u8 {
 
 test "bad messages don't stop good ones" {
     std.testing.log_level = .err;
-    const io = std.testing.io;
     var sent: Io.Writer.Allocating = .init(std.testing.allocator);
     defer sent.deinit();
-    var b: Bridge = .{ .io = io, .gpa = std.testing.allocator, .out = &sent.writer };
-    defer b.pending.deinit(std.testing.allocator);
-
-    var pending: Pending = .{};
-    try b.pending.put(b.gpa, 1, &pending);
+    var b: Bridge = .{ .io = std.testing.io, .gpa = std.testing.allocator, .out = &sent.writer };
+    defer b.calls.deinit(std.testing.allocator);
+    var call: Call = undefined;
+    try b.start(&call, .{ .method = "GET", .target = "/", .body = "", .timeout = 1 });
+    defer b.finish(&call);
 
     const input = comptime frame("{\"foo\":\"BAR\"}") ++ frame("not json") ++
         frame("{\"id\":99}") ++ frame("{\"id\":1,\"status\":404,\"extra\":true,\"body\":\"hi\"}");
     var in: Io.Reader = .fixed(&input);
     try b.receiveAll(&in);
 
-    try std.testing.expect(pending.done.isSet());
-    defer pending.response.?.deinit();
-    try std.testing.expectEqual(404, pending.response.?.value.status);
-    try std.testing.expectEqualStrings("hi", pending.response.?.value.body);
+    const reply = try b.receive(&call, .fromMilliseconds(5));
+    defer reply.deinit();
+    try std.testing.expectEqual(404, reply.value.status);
+    try std.testing.expectEqualStrings("hi", reply.value.body);
 }
 
-test "an unanswered call times out and leaves nothing behind" {
+test "an unanswered call times out, and tells the extension to stop" {
     var sent: Io.Writer.Allocating = .init(std.testing.allocator);
     defer sent.deinit();
     var b: Bridge = .{ .io = std.testing.io, .gpa = std.testing.allocator, .out = &sent.writer };
-    defer b.pending.deinit(std.testing.allocator);
-
-    try std.testing.expectError(error.Timeout, b.call(
-        .{ .method = "GET", .target = "/tabs", .body = "", .timeout = 1 },
-        .fromMilliseconds(5),
-    ));
-    try std.testing.expectEqual(0, b.pending.count());
-
-    const text = sent.written();
-    try std.testing.expectEqual(text.len - 4, std.mem.readInt(u32, text[0..4], native_endian));
+    defer b.calls.deinit(std.testing.allocator);
+    var call: Call = undefined;
+    try b.start(&call, .{ .method = "GET", .target = "/tabs", .body = "", .timeout = 1 });
+    try std.testing.expectError(error.Timeout, b.receive(&call, .fromMilliseconds(5)));
+    b.finish(&call);
+    try std.testing.expectEqual(0, b.calls.count());
+    try std.testing.expect(std.mem.endsWith(u8, sent.written(), "{\"id\":1,\"cancel\":true}"));
 }

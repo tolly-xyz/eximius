@@ -1,5 +1,6 @@
 // Drives a real browser with zaty. Needs a build (or $ZATY), Chromium (or
-// $BROWSER) and, unless HEADLESS is set, a display or xvfb-run.
+// $BROWSER) and, unless HEADLESS is set, a display or xvfb-run. Given a regular
+// expression, it only runs the tests whose names match.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -51,6 +52,7 @@ const site = createServer(async (req, res) => {
     reports.push(JSON.parse(body));
     return res.end();
   }
+  if (req.url === "/moved") return res.writeHead(302, { location: `${home}/signin` }).end();
   if (req.url === "/data.json") {
     res.setHeader("content-type", "application/json");
     return res.end('{"answer":42}');
@@ -66,6 +68,17 @@ const site = createServer(async (req, res) => {
       const socket = new WebSocket("ws://" + location.host + "/socket");
       socket.onopen = () => socket.send("from page");
       socket.onmessage = ({ data }) => { if (data === "last") document.title = "done"; };
+    </script>`);
+  if (req.url === "/troubled") // it has errors of its own, and would notice others
+    return res.end(`<title>fine</title><button id=slow onclick="setTimeout(() =>
+        fetch('/report', { method: 'POST', body: '&quot;sent late&quot;' }), 1500)">Send</button>
+      <button id=ask onclick="confirm('Sure?')">Ask</button><input id=field><script>
+      window.noticed = [];
+      const own = "the page's own";
+      for (const type of ["error", "unhandledrejection"])
+        addEventListener(type, (event) => event.error?.message === own || noticed.push(type), true);
+      for (const name of ["log", "info", "warn", "error", "debug"]) console[name] = () => noticed.push(name);
+      setInterval(() => { throw new Error(own); }, 20);
     </script>`);
   if (req.url === "/observer") return res.end(readFileSync(join(root, "test/observer.html")));
   res.end(`<title>${req.url}</title><h1>Hello ${req.url}</h1>
@@ -109,6 +122,20 @@ const runWith = (program, input, ...args) =>
   });
 const zatyWith = (input, ...args) => runWith(zatyPath, input, ...args);
 const zaty = (...args) => zatyWith("", ...args);
+/** Runs a shell command, and says everything about how it went. */
+const shell = (command, extra) =>
+  new Promise((done) => {
+    execFile("sh", ["-c", command], { env: { ...env, ...extra, zaty: zatyPath } }, (error, stdout, stderr) =>
+      done({ code: error?.code ?? 0, out: stdout.trimEnd(), err: stderr.trimEnd() }));
+  });
+/** Waits for something to become true. */
+async function until(what, test) {
+  for (let i = 0; i < 100; i++) {
+    if (await test()) return;
+    await sleep(50);
+  }
+  assert.fail(`waited 5 seconds for ${what}`);
+}
 let token;
 
 async function api(method, path, body, headers = {}) {
@@ -118,8 +145,8 @@ async function api(method, path, body, headers = {}) {
     body: body && JSON.stringify(body),
   });
   const type = response.headers.get("content-type");
-  const data = type.includes("json") ? await response.json()
-    : type.includes("text") ? await response.text() : Buffer.from(await response.arrayBuffer());
+  const data = type === "application/json" ? await response.json()
+    : /text|ndjson/.test(type) ? await response.text() : Buffer.from(await response.arrayBuffer());
   return { status: response.status, data };
 }
 const ok = async (...args) => {
@@ -281,6 +308,49 @@ const tests = {
     await zaty("close-tab");
   },
 
+  async "network traffic can be followed"() {
+    await zaty("goto", `${home}/live`);
+    const follow = (...args) => {
+      const child = spawn(zatyPath, ["network", "follow", ...args], { env });
+      const said = { out: "", err: "", stop: () => child.kill() };
+      child.stdout.on("data", (data) => (said.out += data));
+      child.stderr.on("data", (data) => (said.err += data));
+      return said;
+    };
+    const sockets = follow("/socket");
+    const all = follow("--type", "all");
+    // This connection was open before, so nobody knows whether it matches.
+    await until("both to start", async () => {
+      await zaty("eval", "socket.send('early')", "--main");
+      return sockets.err && all.out;
+    });
+    assert.match(sockets.err, /already open.*reload/);
+    assert.equal(sockets.out, "");
+    await zaty("network", "start", "data.json");
+    await zaty("reload");
+    await zaty("eval", "fetch('/data.json').then((r) => r.text())", "--main");
+    await until("all of it", () => all.out.includes("data.json") && sockets.out.split("\n").length > 3);
+    sockets.stop();
+    const url = `${home.replace("http:", "ws:")}/socket`;
+    assert.deepEqual(sockets.out.trim().split("\n").sort().map((line) => JSON.parse(line)), [
+      { type: "websocket", url, direction: "received", body: "AP8=", base64: true },
+      { type: "websocket", url, direction: "received", body: "last" },
+      { type: "websocket", url, direction: "sent", body: "from page" },
+    ]);
+    // One stopped, but the others go on.
+    await zaty("eval", "socket.send('late')", "--main");
+    await until("the last message", () => all.out.includes('"late"'));
+    all.stop();
+    assert.ok(all.out.includes(`{"type":"document","url":"${home}/live"`));
+    assert.match(await zaty("network", "show"), /^1 {2}fetch {2}GET 200 {2}[^ ]*data\.json {2}13 B {2}\{"answer":42\}$/);
+    await zaty("network", "stop");
+
+    await assert.rejects(zaty("network", "follow", "--type", "nope"), /unknown type nope/);
+    const limited = await shell('"$zaty" network follow --timeout 300');
+    assert.deepEqual(limited, { code: 124, out: "", err: "error: timed out" });
+    await zaty("close-tab");
+  },
+
   async "plugins can be edited without a reload"() {
     const source = (version) => `// @action read ${home}/{page}
       zaty.actions.read = async ({ page }) => {
@@ -292,25 +362,233 @@ const tests = {
       assert.deepEqual((await read({ page: "a b" })).data, [1, "a b", "Hello /a%20b"]);
       rewrite(source(2));
       assert.deepEqual((await read({ page: "c" })).data, [2, "c", "Hello /c"]);
-      assert.equal((await read({})).status, 400);
+      assert.equal((await read({ pag: "d" })).status, 400);
       assert.equal((await api("POST", `/plugins/${plugin}/nope`, {})).status, 404);
     });
   },
 
-  async "a plugin that times out is stopped"() {
-    const before = (await ok("GET", "/tabs")).length;
-    await withPlugin(`// @action hang ${home}/hang
-      zaty.actions.hang = () => new Promise(() => {});`, async () => {
-      assert.equal((await api("POST", `/plugins/${plugin}/hang?timeout=1500`, {})).status, 504);
+  async "plugins say what they can do, and check what they're given"() {
+    await withPlugin(`// @action greet ${home}/{page}  Says hello.
+      // @arg name Whom to greet
+      zaty.actions.greet = async ({ name, page }) => [name, page];
+      // @action links
+      zaty.actions.links = async () => document.links.length;`, async (rewrite) => {
+      assert.match(await zaty("run"), /^e2e greet {3}Says hello\.\ne2e links\n/);
+      assert.match(await zaty("run", plugin),
+        /^zaty run e2e greet name=… \[page=…\]\n {4}Says hello\.\n {4}name {2}Whom to greet\n/);
+      assert.deepEqual(await ok("GET", "/plugins"), [{
+        name: plugin,
+        actions: [
+          {
+            name: "greet", description: "Says hello.", address: `${home}/{page}`, args: [
+              { name: "name", description: "Whom to greet", required: true },
+              { name: "page", description: "", required: false },
+            ],
+          },
+          { name: "links", description: "", args: [] },
+        ],
+      }]);
+
+      await assert.rejects(zaty("run", "nope"), /no plugin called nope, only e2e$/);
+      await assert.rejects(zaty("run", "nope", "greet"), /no plugin called nope, only e2e$/);
+      await assert.rejects(zaty("run", plugin, "nope"), /e2e has no action called nope, only greet and links$/);
+      await assert.rejects(zaty("run", plugin, "greet"), /e2e greet needs name: Whom to greet$/);
+      await assert.rejects(zaty("run", plugin, "greet", "nam=Ann"), /e2e greet takes name and page, not nam;/);
+      await assert.rejects(zaty("run", plugin, "greet", "name=Ann", "page="), /page is empty$/);
+      assert.equal(await zatyWith("Ann\n", "run", plugin, "greet", "name=-", "page=a b"), '["Ann","a b"]');
+      rewrite("// @arg early");
+      await assert.rejects(zaty("run", plugin), /e2e\.js:1: @arg should be below the @action/);
+      await assert.rejects(zaty("run", plugin, "greet"), /e2e\.js:1: @arg should be below the @action/);
     });
-    await sleep(200);
-    assert.equal((await ok("GET", "/tabs")).length, before);
+  },
+
+  async "an action opens the page it's for, or uses the one you're on"() {
+    const { id: other } = await ok("POST", "/tabs", { url: `${home}/other` });
+    const { id: room } = await ok("POST", "/tabs", { url: `${home}/room/1` }); // the current one
+    const run = (rest, extra) => shell(`"$zaty" run e2e ${rest}`, extra);
+    const refused = async (rest, message) => {
+      const { code, out, err } = await run(rest);
+      assert.deepEqual([code, out], [1, ""]);
+      assert.equal(err, `error: ${message}`);
+    };
+    await withPlugin(`const where = async () => location.pathname;
+      // @action where ${home}/room/{room}
+      zaty.actions.where = where;
+      // @action near ${home}/room/*
+      zaty.actions.near = where;
+      // @action any
+      zaty.actions.any = where;
+      // @action moved ${home.replace("127.0.0.1", "localhost")}/moved
+      zaty.actions.moved = where;`, async () => {
+      // All of the address: a tab of its own, which doesn't get in the way.
+      assert.deepEqual(await run("where room=2"), { code: 0, out: '"/room/2"', err: "" });
+      assert.equal((await ok("GET", "/tabs/current")).id, room);
+      // Only a part of it: the page we're on, which has to fit.
+      const here = { code: 0, out: '"/room/1"', err: `in the current tab, ${home}/room/1` };
+      assert.deepEqual(await run("where"), here);
+      assert.deepEqual(await run("near"), here);
+      assert.deepEqual(await run("any"), here);
+      assert.deepEqual(await run(`where room=1 --tab ${room}`), { ...here, err: "" });
+      assert.equal(await ok("POST", `/plugins/${plugin}/where`, {}), "/room/1");
+      await refused(`where room=2 --tab ${room}`,
+        `e2e where needs a page at ${home}/room/2, but tab ${room} is at ${home}/room/1`);
+      await refused(`near --tab ${other}`,
+        `e2e near needs a page at ${home}/room/*, but tab ${other} is at ${home}/other`);
+      await refused("moved", `${home.replace("127.0.0.1", "localhost")}/moved led to ${home}/signin; you may have to sign in there first`);
+
+      await zaty("use", String(other));
+      await refused("where", `e2e where needs a page at ${home}/room/{room}, but the current tab is at ${home}/other. Give room to open one`);
+      assert.equal((await run("any")).out, '"/other"');
+      assert.deepEqual(await run("where", { ZATY_TAB: String(room) }), here);
+      assert.equal((await run("where room=3", { ZATY_TAB: String(room) })).out, '"/room/3"');
+      await zaty("close-tab");
+      await refused("any", "there's no current tab; open a page first");
+    });
+    await ok("DELETE", `/tabs/${room}`);
+    await until("their own tabs to close", async () =>
+      !(await ok("GET", "/tabs")).some(({ url }) => /\/room\/|signin/.test(url)));
+  },
+
+  async "an action can go on until nobody listens"() {
+    const { id } = await ok("POST", "/tabs", { url: `${home}/room/1` });
+    const title = async () => (await ok("GET", `/tabs/${id}`)).title;
+    await withPlugin(`// @action count
+      zaty.actions.count = async function* () {
+        document.title = "counting";
+        try {
+          for (let i = 1; ; i++) {
+            yield i;
+            await zaty.sleep(20);
+          }
+        } finally {
+          document.title = "stopped";
+        }
+      };
+      // @action once
+      zaty.actions.once = async function* () {
+        yield 1;
+        await zaty.wait({ text: "never", timeout: 1e9 });
+      };
+      // @action three
+      zaty.actions.three = function* () { yield* [1, 2, 3]; };`, async () => {
+      const abort = new AbortController();
+      const response = await fetch(`http://127.0.0.1:${port}/plugins/${plugin}/count`, {
+        method: "POST", headers: { authorization: `Bearer ${token}` }, signal: abort.signal,
+      });
+      assert.equal(response.headers.get("content-type"), "application/x-ndjson");
+      let text = "";
+      for await (const chunk of response.body) {
+        text += Buffer.from(chunk);
+        if (text.split("\n").length > 3) break;
+      }
+      abort.abort();
+      assert.match(text, /^\{"value":1\}\n\{"value":2\}\n\{"value":3\}\n/);
+      await until("the action to notice", async () => (await title()) === "stopped");
+
+      const start = Date.now();
+      assert.equal((await shell('"$zaty" run e2e count | head -n 2')).out, "1\n2");
+      assert.equal((await shell('"$zaty" run e2e once | head -n 1')).out, "1");
+      assert.ok(Date.now() - start < 5000, "it doesn't wait for more");
+      await until("the action to notice", async () => (await title()) === "stopped");
+      assert.equal((await shell('"$zaty" run e2e three')).out, "1\n2\n3");
+
+      const limited = await shell('"$zaty" run e2e once --timeout 500');
+      assert.deepEqual([limited.code, limited.out], [124, "1"]);
+      assert.match(limited.err, /\nerror: timed out/);
+      const running = shell('"$zaty" run e2e once');
+      await sleep(500);
+      await ok("DELETE", `/tabs/${id}`);
+      const { code, out, err } = await running;
+      assert.deepEqual([code, out], [1, "1"]);
+      assert.match(err, /\nerror: the page went away before the action finished$/);
+    });
+  },
+
+  async "what goes wrong in a plugin gets back to whoever runs it"() {
+    const { id } = await ok("POST", "/tabs", { url: `${home}/troubled` });
+    const run = (rest) => shell(`"$zaty" run e2e go --tab ${id} ${rest}`);
+    await withPlugin("", async (rewrite) => {
+      const go = (code) => rewrite(`// @action go\nzaty.actions.go = ${code}`);
+      for (const [code, message] of [
+        ["async () => { let x = = 1; };", /^error: e2e\.js:2: SyntaxError: /],
+        ["async () => {\n  null.x;\n};", /^error: e2e\.js:3: TypeError: /],
+        ["async () => {\n  await zaty.click({ target: '#nope' });\n};", /^error: e2e\.js:3: nothing matches #nope$/],
+        ["async () => { setTimeout(() => {\n  JSON.parse('{oops');\n}, 20); await zaty.sleep(5000); };", /^error: e2e\.js:3: SyntaxError: /],
+        ["async () => {\n  Promise.reject(new Error('nobody waits'));\n  await zaty.sleep(5000); };", /^error: e2e\.js:3: nobody waits$/],
+        ["async () => {\n  zaty.press({ key: 'Escape' });\n  return 1; };", /^error: e2e\.js:3: zaty\.press needs an await in front of it$/],
+        ["async () => { for await (const _ of zaty.network()); };", /^error: e2e\.js:2: zaty\.network needs a \/\/ @network line/],
+        ["async () => { await zaty.click({ target: '#ask' }); };", /^error: the page is showing a dialog \(confirm: "Sure\?"\)/],
+      ]) {
+        go(code);
+        const { code: exit, out, err } = await run("");
+        assert.match(err, message, code);
+        assert.deepEqual([exit, out], [1, ""], code);
+      }
+      await zaty("dialog", "accept", "--tab", String(id));
+
+      go("async () => { console.log('starting', { a: 1 }); console.error(new Error('minor')); return { ok: true }; };");
+      assert.deepEqual(await run(""), { code: 0, out: '{"ok":true}', err: 'starting {"a":1}\ne2e.js:2: minor' });
+      const path = `/plugins/${plugin}/go?tab=${id}`;
+      assert.deepEqual(await ok("POST", path, {}), { ok: true });
+      assert.equal(await ok("POST", `${path}&log`, {}),
+        '{"log":"starting {\\"a\\":1}"}\n{"log":"e2e.js:2: minor"}\n{"value":{"ok":true}}\n');
+
+      go("() => new Promise(() => {});");
+      const { status, data } = await api("POST", `${path}&timeout=500`, {});
+      assert.deepEqual([status, data.status], [504, 504]);
+      assert.equal((await run("--timeout 500")).code, 124);
+
+      // What an action leaves behind doesn't hurt others.
+      go("async () => { (async () => { for (;;) await zaty.sleep(20); })(); await zaty.sleep(500); return 1; };");
+      assert.deepEqual(await Promise.all([run(""), sleep(250).then(() => run(""))]),
+        Array(2).fill({ code: 0, out: "1", err: "" }));
+
+      // Only one of them can have the keyboard.
+      rewrite(`// @action go\n// @arg text\nzaty.actions.go = async ({ text }) => zaty.type({ target: "#field", text });`);
+      await Promise.all(["aaaaaaaaaa", "bbbbbbbbbb"].map((text) => ok("POST", path, { text })));
+      assert.match(await zaty("eval", "document.querySelector('#field').value", "--tab", String(id)), /^"(a{10}b{10}|b{10}a{10})"$/);
+    });
+    assert.equal(await zaty("eval", "JSON.stringify(noticed)", "--main", "--tab", String(id)), '"[]"');
+    await ok("DELETE", `/tabs/${id}`);
+  },
+
+  async "an action can read its page's traffic from the start"() {
+    await withPlugin(`// @action listen ${home}/live
+      // @network /socket --type websocket
+      zaty.actions.listen = async () => {
+        const said = [];
+        for await (const { direction, body, base64 } of zaty.network()) {
+          said.push(base64 ? "binary" : body);
+          if (said.length === 3) break;
+        }
+        // It starts over, however much has been read.
+        for await (const { body } of zaty.network())
+          if (body === "last") return said.sort();
+      };`, async () => {
+      assert.deepEqual(await ok("POST", `/plugins/${plugin}/listen`), ["binary", "from page", "last"]);
+    });
+  },
+
+  async "an action's own tab closes, but not too soon"() {
+    const open = async () => (await ok("GET", "/tabs")).filter(({ url }) => url === `${home}/troubled`).length;
+    await withPlugin(`// @action send ${home}/troubled
+      zaty.actions.send = async () => zaty.click({ target: "#slow" });
+      // @action hang ${home}/troubled
+      zaty.actions.hang = () => new Promise(() => {});`, async () => {
+      await ok("POST", `/plugins/${plugin}/send`);
+      assert.equal(await open(), 1);
+      await until("a message that the page takes its time for", () => reports.includes("sent late"));
+      await until("the tab to close", async () => !(await open()));
+      assert.equal((await api("POST", `/plugins/${plugin}/hang?timeout=1500`)).status, 504);
+      await sleep(200);
+      assert.equal(await open(), 0, "it closes at once if the time is up");
+    });
   },
 
   async "a page notices nothing while a plugin uses it"() {
-    const before = (await ok("GET", "/tabs")).length;
     const text = "Hello, World! 🕷\n\nüber #tag @name";
     await withPlugin(`// @action send ${home}/observer
+      // @arg text
       zaty.actions.send = async ({ text }) => {
         await zaty.type({ target: "#editor", text });
         await zaty.click({ target: "#send" });
@@ -319,8 +597,7 @@ const tests = {
       };`, async () => {
       assert.equal(await ok("POST", `/plugins/${plugin}/send`, { text }), "sent");
     });
-    assert.equal(reports.length, 1);
-    const [{ text: typed, seen }] = reports;
+    const { text: typed, seen } = reports.at(-1);
     console.log("  seen by the page:", JSON.stringify(seen));
     assert.equal(typed.replace(/\s+/g, " ").trim(), text.replace(/\s+/g, " "));
     assert.ok(seen.keys > 20);
@@ -337,8 +614,6 @@ const tests = {
     assert.equal(seen.paused, false);
     assert.ok(seen.clickOffset >= seen.windowY + seen.toolbar - 10, "click ignores the toolbar");
     assert.equal(seen.hostProbe, seen.closedProbe);
-    await sleep(200);
-    assert.equal((await ok("GET", "/tabs")).length, before, "the plugin's tab is closed");
   },
 
   async "an agent can use a page from the command line"() {
@@ -383,6 +658,10 @@ const tests = {
     assert.match(await zaty("dialog"), /"message":"Sure\?"/);
     assert.match(await zaty("dialog", "accept"), /^said true/);
     await assert.rejects(zaty("dialog", "accept"), /isn't showing a dialog/);
+    // A page doesn't get to decide whether its tab closes.
+    await zaty("eval", "onbeforeunload = (event) => event.preventDefault()", "--main");
+    await zaty("close-tab");
+    assert.doesNotMatch(await zaty("tabs"), /\/dialog/);
   },
 
   async "secrets stay out of sight"() {
@@ -489,6 +768,7 @@ try {
   await zaty("open");
   token = readFileSync(join(data, "main/token"), "utf8");
   for (const [name, test] of Object.entries(tests)) {
+    if (!new RegExp(process.argv[2] ?? "").test(name)) continue;
     const start = Date.now();
     let timer;
     const limit = new Promise((_, reject) => {

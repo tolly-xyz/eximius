@@ -6,10 +6,10 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const fatal = std.process.fatal;
 
+const plugins = @import("plugins.zig");
 const profiles = @import("profile.zig");
 const launcher = @import("launcher.zig");
 const Client = @import("client.zig").Client;
-const Reply = @import("client.zig").Reply;
 const Profile = profiles.Profile;
 
 const Command = struct {
@@ -57,8 +57,8 @@ const commands = [_]Command{
     .{ .name = "dialog", .usage = "[accept [TEXT] | dismiss]", .help = "show or answer an alert, confirm or prompt", .max = 2, .run = dialog },
 
     .{ .name = "eval", .usage = "JAVASCRIPT", .help = "run code apart from the page's own scripts, or among them with --main", .min = 1, .max = 1, .options = &.{"main"}, .run = eval },
-    .{ .name = "network", .usage = "start [URL_PART] | show [NUMBER] | stop", .help = "record fetches and live messages, list them, or print one in full", .min = 1, .max = 2, .options = &.{ "type=", "after=" }, .run = network },
-    .{ .name = "run", .usage = "PLUGIN ACTION [NAME=VALUE...]", .help = "run a plugin; NAME=- reads stdin", .min = 2, .max = 100, .options = &.{"keep"}, .run = plugin },
+    .{ .name = "network", .usage = "start [URL_PART] | show [NUMBER] | stop | follow [URL_PART]", .help = "record fetches and live messages, list them, or print one in full; follow prints each in full as it comes", .min = 1, .max = 2, .options = &.{ "type=", "after=" }, .run = network },
+    .{ .name = "run", .usage = "[PLUGIN [ACTION [NAME=VALUE...]]]", .help = "run a plugin's action, or say which there are; NAME=- reads stdin", .max = 100, .run = runPlugin },
     .{ .name = "call", .usage = "METHOD PATH [JSON|-]", .help = "make a raw API request", .min = 2, .max = 3, .run = call },
 };
 
@@ -76,6 +76,8 @@ const Cli = struct {
     rest: []const []const u8,
     options: std.StringHashMapUnmanaged([]const u8),
     dirs: profiles.Dirs,
+    /// whether anything has been printed of what may go on forever
+    streaming: bool = false,
 
     fn arg(c: *Cli, index: usize) ?[]const u8 {
         return if (index < c.args.len) c.args[index] else null;
@@ -115,27 +117,66 @@ const Cli = struct {
 
     /// Makes a request, or explains why it failed and exits.
     fn request(c: *Cli, method: std.http.Method, path: []const u8, body: ?[]const u8) ![]const u8 {
+        return c.send(method, path, body, printNow);
+    }
+
+    /// The same, for answers that can come in lines, one after another.
+    fn send(c: *Cli, method: std.http.Method, path: []const u8, body: ?[]const u8, onLine: fn (*Cli, []const u8) anyerror!void) ![]const u8 {
         const target_client = try c.client();
         const separator: u8 = if (std.mem.findScalar(u8, path, '?') == null) '?' else '&';
         const target = if (c.options.get("timeout")) |ms|
             try std.fmt.allocPrint(c.arena, "{s}{c}timeout={s}", .{ path, separator, ms })
         else
             path;
-        const reply: Reply = target_client.request(method, target, body) catch |err| switch (err) {
+        const reply = target_client.request(method, target, body, c, onLine) catch |err| switch (err) {
             error.NotRunning => fatal("{0s} isn't running; start it with `zaty open {0s}`", .{target_client.profile.name}),
+            error.CutOff => fatal("the answer was cut off", .{}),
             // Never retried: whatever it asked for may have happened.
             else => fatal("lost contact with the browser: {t}", .{err}),
         };
-        if (reply.status != .ok) {
-            const problem = std.json.parseFromSliceLeaky(struct { @"error": []const u8 }, c.arena, reply.body, .{}) catch
-                fatal("unexpected answer {d}: {s}", .{ @backingInt(reply.status), reply.body });
-            fatal("{s}", .{problem.@"error"});
-        }
+        if (reply.status != .ok) c.failed(reply.body);
         return reply.body;
     }
 
+    fn failed(c: *Cli, body: []const u8) noreturn {
+        const Problem = struct { @"error": []const u8, status: u16 = 0 };
+        const problem = std.json.parseFromSliceLeaky(Problem, c.arena, body, .{ .ignore_unknown_fields = true }) catch
+            fatal("unexpected answer: {s}", .{body});
+        std.log.err("{s}", .{problem.@"error"});
+        std.process.exit(if (problem.status == 504) 124 else 1); // like `timeout`
+    }
+
+    /// Prints something that may have more coming after it.
+    fn printNow(c: *Cli, line: []const u8) !void {
+        c.printLine(line) catch cantPrint();
+        c.out.flush() catch cantPrint();
+        if (c.streaming) return;
+        c.streaming = true;
+        // So that `| head -n 1` ends right away, and not once there's more to print.
+        _ = try c.io.concurrent(exitWithReader, .{});
+    }
+
+    fn cantPrint() noreturn {
+        if (readerGone(0)) std.process.exit(0);
+        fatal("couldn't write the output", .{});
+    }
+
+    fn exitWithReader() void {
+        if (readerGone(-1)) std.process.exit(0);
+    }
+
+    fn readerGone(wait_ms: i32) bool {
+        var fds = [_]std.posix.pollfd{.{ .fd = 1, .events = 0, .revents = 0 }};
+        _ = std.posix.poll(&fds, wait_ms) catch return false;
+        return fds[0].revents != 0;
+    }
+
+    fn tabPath(c: *Cli, route: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(c.arena, "/tabs/{s}/{s}", .{ c.tab(), route });
+    }
+
     fn tabRequest(c: *Cli, method: std.http.Method, route: []const u8, body: ?[]const u8) ![]const u8 {
-        return c.request(method, try std.fmt.allocPrint(c.arena, "/tabs/{s}/{s}", .{ c.tab(), route }), body);
+        return c.request(method, try c.tabPath(route), body);
     }
 
     /// Does something to the page, then says where that led.
@@ -167,6 +208,11 @@ const Tab = struct {
 
 pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const arena = init.arena.allocator();
+    // Without one of these, the first connection would take its place, and get
+    // whatever we print.
+    for (0..3) |fd| if (std.posix.errno(std.posix.system.fcntl(@intCast(fd), std.posix.F.GETFD, @as(usize, 0))) == .BADF) {
+        _ = try Io.Dir.openFileAbsolute(init.io, "/dev/null", .{ .mode = .read_write });
+    };
     var out_buffer: [4096]u8 = undefined;
     var stdout: Io.File.Writer = .initStreaming(.stdout(), init.io, &out_buffer);
     const out = &stdout.interface;
@@ -188,7 +234,11 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         else => return err,
     };
     if (name_index > 0) try parsed.options.put(arena, "p", args[1]);
-    if (parsed.options.contains("help")) return printCommand(out, command);
+    if (parsed.options.contains("help")) {
+        try printCommand(out, command);
+        if (command.run == &runPlugin) try out.writeAll("\n" ++ @embedFile("plugins.md"));
+        return;
+    }
 
     var cli: Cli = .{
         .init = init,
@@ -202,6 +252,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         .dirs = try .init(arena, init.environ_map),
     };
     try command.run(&cli);
+    if (cli.streaming) std.process.exit(0); // rather than wait for exitWithReader
 }
 
 const Parsed = struct {
@@ -370,6 +421,7 @@ fn environment(c: *Cli) !void {
 // Tabs
 
 fn checkTab(id: []const u8) []const u8 {
+    if (std.mem.eql(u8, id, "current")) return id;
     for (id) |char| if (!std.ascii.isDigit(char)) fatal("{s} isn't a tab; see `zaty tabs`", .{id});
     if (id.len == 0) fatal("a tab can't be empty; see `zaty tabs`", .{});
     return id;
@@ -507,19 +559,22 @@ fn eval(c: *Cli) !void {
 }
 
 fn network(c: *Cli) !void {
+    const types = c.options.get("type");
     if (std.mem.eql(u8, c.args[0], "start")) {
-        var types: ?[]const []const u8 = null;
-        if (c.options.get("type")) |value| {
-            var names: std.ArrayList([]const u8) = .empty;
-            var parts = std.mem.splitScalar(u8, value, ',');
-            while (parts.next()) |part| try names.append(c.arena, part);
-            types = names.items;
-        }
-        _ = try c.tabRequest(.POST, "network", try c.json(.{ .match = c.arg(1), .types = types }));
+        _ = try c.tabRequest(.POST, "network", try c.json(.{
+            .match = c.arg(1),
+            .types = if (types) |list_of_types| try plugins.split(c.arena, list_of_types) else null,
+        }));
     } else if (std.mem.eql(u8, c.args[0], "stop")) {
         _ = try c.tabRequest(.DELETE, "network", null);
     } else if (std.mem.eql(u8, c.args[0], "show")) {
         if (c.arg(1)) |id| try printEntry(c, id) else try listEntries(c);
+    } else if (std.mem.eql(u8, c.args[0], "follow")) {
+        var route: Io.Writer.Allocating = .init(c.arena);
+        try route.writer.writeAll("network?follow");
+        if (c.arg(1)) |part| try route.writer.print("&match={s}", .{try encode(c.arena, part)});
+        if (types) |list_of_types| try route.writer.print("&types={s}", .{try encode(c.arena, list_of_types)});
+        _ = try c.send(.GET, try c.tabPath(route.written()), null, printResult);
     } else fatal("usage: zaty network {s}", .{c.command.usage});
 }
 
@@ -554,15 +609,17 @@ fn listEntries(c: *Cli) !void {
         try c.out.print("({d} older; --after 0 shows them)\n", .{entries.len - listed_entries});
         entries = entries[entries.len - listed_entries ..];
     }
-    for (entries) |entry| {
-        try c.out.print("{d}  {s}  ", .{ entry.id, entry.type });
-        if (entry.direction) |direction| try c.out.print("{s}  ", .{direction}) else //
-        try c.out.print("{s} {d}  ", .{ entry.method orelse "", entry.status orelse 0 });
-        try c.out.print("{s}  {d} B  ", .{ entry.url, entry.size });
-        if (entry.event) |event| try c.out.print("{s}: ", .{event});
-        try c.out.print("{s}\n", .{if (entry.binary) "(binary)" else entry.preview});
-    }
+    for (entries) |entry| try printSummary(c, entry);
     if (entries.len == 0) try c.out.writeAll("nothing yet\n");
+}
+
+fn printSummary(c: *Cli, entry: Entry) !void {
+    try c.out.print("{d}  {s}  ", .{ entry.id, entry.type });
+    if (entry.direction) |direction| try c.out.print("{s}  ", .{direction}) else //
+    try c.out.print("{s} {d}  ", .{ entry.method orelse "", entry.status orelse 0 });
+    try c.out.print("{s}  {d} B  ", .{ entry.url, entry.size });
+    if (entry.event) |event| try c.out.print("{s}: ", .{event});
+    try c.out.print("{s}\n", .{if (entry.binary) "(binary)" else entry.preview});
 }
 
 /// Only the body, so that it can be piped to something that understands it.
@@ -577,16 +634,51 @@ fn printEntry(c: *Cli, id: []const u8) !void {
     try c.out.writeAll(bytes);
 }
 
-fn plugin(c: *Cli) !void {
+fn runPlugin(c: *Cli) !void {
+    if (c.args.len < 2) return describePlugins(c);
     var values: std.json.ObjectMap = .empty;
+    var read_stdin = false;
     for (c.args[2..]) |pair| {
         const equals = std.mem.findScalar(u8, pair, '=') orelse fatal("{s} should be NAME=VALUE", .{pair});
-        const value = pair[equals + 1 ..];
-        try values.put(c.arena, pair[0..equals], .{ .string = if (std.mem.eql(u8, value, "-")) try c.stdin() else value });
+        var value = pair[equals + 1 ..];
+        if (std.mem.eql(u8, value, "-")) {
+            if (read_stdin) fatal("only one argument can come from stdin", .{});
+            read_stdin = true;
+            value = try c.stdin();
+        }
+        try values.put(c.arena, pair[0..equals], .{ .string = value });
     }
-    for (c.args[0..2]) |name| if (!profiles.validName(name)) fatal("{s} isn't a plugin or action name", .{name});
-    const path = try std.fmt.allocPrint(c.arena, "/plugins/{s}/{s}{s}", .{ c.args[0], c.args[1], if (c.has("keep")) "?keep" else "" });
-    try c.printLine(try c.request(.POST, path, try c.json(std.json.Value{ .object = values })));
+    var path: Io.Writer.Allocating = .init(c.arena);
+    try path.writer.print("/plugins/{s}/{s}?log", .{ try encode(c.arena, c.args[0]), try encode(c.arena, c.args[1]) });
+    // ZATY_TAB only replaces the current tab, which not every action uses.
+    if (c.has("tab")) try path.writer.print("&tab={s}", .{c.tab()}) else //
+    if (c.init.environ_map.contains("ZATY_TAB")) try path.writer.print("&current={s}", .{c.tab()});
+    _ = try c.send(.POST, path.written(), try c.json(std.json.Value{ .object = values }), printResult);
+}
+
+fn describePlugins(c: *Cli) !void {
+    const dir = try c.dirs.plugins(c.arena);
+    const all = try plugins.all(c.io, c.arena, dir);
+    if (c.arg(0)) |name| {
+        const found = for (all) |plugin| {
+            if (std.mem.eql(u8, plugin.name, name)) break plugin;
+        } else fatal("{s}", .{try plugins.noPlugin(c.arena, dir, all, name)});
+        if (found.@"error") |problem| fatal("{s}", .{problem});
+        return plugins.write(c.out, found);
+    }
+    if (all.len == 0) return c.out.print("There are no plugins in {s}. `zaty run --help` explains how to write one.\n", .{dir});
+    try plugins.writeAll(c.out, all);
+    try c.out.writeAll("\n`zaty run PLUGIN` tells you more about a plugin's actions.\n");
+}
+
+/// A line is {"value":…}, {"log":"…"} or, only at the end, {"error":"…"}. Results
+/// go to stdout and everything about them to stderr, so that they stay apart.
+fn printResult(c: *Cli, line: []const u8) !void {
+    const start = "{\"value\":";
+    if (std.mem.startsWith(u8, line, start)) return c.printNow(line[start.len .. line.len - 1]);
+    const entry = std.json.parseFromSlice(struct { log: []const u8 }, c.init.gpa, line, .{}) catch c.failed(line);
+    defer entry.deinit();
+    std.debug.print("{s}\n", .{entry.value.log});
 }
 
 fn call(c: *Cli) !void {

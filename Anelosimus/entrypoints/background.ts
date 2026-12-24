@@ -1,4 +1,5 @@
-import { handle } from "@/lib/routes";
+import { cancelAll, handle } from "@/lib/routes";
+import { input, readNetwork } from "@/lib/runs";
 import { actions } from "@/lib/tabs";
 
 const HOST = "xyz.tolly.zatypota";
@@ -22,13 +23,20 @@ export default defineBackground(() => {
       else {
         const response = await handle(message);
         // The host may have gone away in the meantime.
-        if (native === port) port.postMessage(response);
+        if (!response || native !== port) return;
+        try {
+          port.postMessage(response);
+        } catch (error) {
+          const body = JSON.stringify({ error: `the result can't be sent: ${(error as Error).message}` });
+          port.postMessage({ id: response.id, status: 500, type: "application/json", body: `${body}\n` });
+        }
       }
     });
     port.onDisconnect.addListener(() => {
       const crashed = status.port !== undefined;
       status = { error: fatal ?? chrome.runtime.lastError?.message ?? "zatypota quit" };
       native = undefined;
+      cancelAll();
       if (crashed) setTimeout(connect, 1000);
     });
   }
@@ -47,11 +55,16 @@ export default defineBackground(() => {
       reply(status);
       return;
     }
-    // A plugin asking for real input in its own tab.
+    // A plugin asking for what only we can give it.
     const tabId = sender.tab?.id;
-    if (tabId === undefined || !Object.hasOwn(actions, message.op)) return;
-    actions[message.op](tabId, message.args ?? {}).then(
-      () => reply({ value: null }),
+    const { op, args = {}, who } = message;
+    if (tabId === undefined || !who || !(op === "network" || Object.hasOwn(actions, op))) return;
+    const answer =
+      op === "network"
+        ? readNetwork(who, args.after)
+        : input(tabId, who, () => actions[op](tabId, args));
+    answer.then(
+      (value) => reply({ value: value ?? null }),
       (error) => reply({ error: error.message }),
     );
     return true; // replies later

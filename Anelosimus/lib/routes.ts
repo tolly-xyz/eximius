@@ -1,9 +1,20 @@
-import { cdp, detach } from "./debugger";
+import { cdp, detach, openDialog, unlessDialog } from "./debugger";
 import { HttpError } from "./errors";
 import { drainCapture, startCapture, stopCapture } from "./network";
 import { callPage } from "./page";
 import { runPlugin } from "./plugins";
-import { actions, describe, getTab, navigate, openTab } from "./tabs";
+import { checkAllowed } from "./settings";
+import {
+  act,
+  actions,
+  currentTab,
+  describe,
+  getTab,
+  navigate,
+  openTab,
+  setCurrentTab,
+  upload,
+} from "./tabs";
 
 export type Request = {
   id: number;
@@ -68,34 +79,65 @@ async function screenshot(tabId: number, query: URLSearchParams) {
   return new Raw(`image/${format}`, data, true);
 }
 
+async function answerDialog(tabId: number, { accept, text }: any) {
+  if (!openDialog(tabId)) throw new HttpError(409, "the page isn't showing a dialog");
+  if (typeof accept !== "boolean") throw new HttpError(400, "accept must be true or false");
+  await cdp(tabId, "Page.handleJavaScriptDialog", { accept, promptText: text });
+}
+
+/** Routes that work whatever the tab is showing. */
 async function tabRoute(method: string, tabId: number, name: string, context: Context) {
-  const { query, body, timeout } = context;
-  const target = {
-    ref: query.get("ref") ?? undefined,
-    selector: query.get("selector") ?? undefined,
-  };
+  const { body } = context;
+  const tab = await getTab(tabId);
   switch (`${method} ${name}`) {
     case "GET ":
-      return describe(await getTab(tabId));
+      return describe(tab);
     case "DELETE ":
       return void (await chrome.tabs.remove(tabId));
-    case "POST navigate":
-      return describe(await navigate(tabId, body));
+    case "POST use":
+      await setCurrentTab(tabId);
+      return describe(tab);
     case "POST detach":
       return void (await detach(tabId));
+    case "POST navigate":
+      return describe(await unlessDialog(tabId, () => navigate(tabId, body)));
+  }
+  await checkAllowed(tab.url);
+  switch (`${method} ${name}`) {
+    case "GET dialog":
+      return { dialog: openDialog(tabId) ?? null };
+    case "POST dialog":
+      // Answering one dialog can bring up the next.
+      return act(tabId, () => answerDialog(tabId, body));
+  }
+  return unlessDialog(tabId, () => pageRoute(method, tabId, name, context));
+}
+
+/** Routes that need the page to respond. */
+async function pageRoute(method: string, tabId: number, name: string, context: Context) {
+  const { query, body, timeout } = context;
+  const target = query.get("target") ?? undefined;
+  const plain = (text: string) => new Raw("text/plain; charset=utf-8", text);
+  switch (`${method} ${name}`) {
     case "GET snapshot":
-      return new Raw("text/plain; charset=utf-8", await callPage(tabId, ["snapshot"]));
+      return plain(
+        await callPage(tabId, ["snapshot"], { target, find: query.get("find") ?? undefined }),
+      );
     case "GET text":
-      return new Raw("text/plain; charset=utf-8", await callPage(tabId, ["text"], target));
+      return plain(await callPage(tabId, ["text"], { target }));
     case "GET screenshot":
       return screenshot(tabId, query);
     case "POST click":
+    case "POST hover":
     case "POST type":
     case "POST press":
+    case "POST select":
     case "POST scroll":
-      return actions[name](tabId, body);
+      return act(tabId, () => actions[name](tabId, body));
+    case "POST upload":
+      return act(tabId, () => upload(tabId, body));
     case "POST wait":
-      return callPage(tabId, ["wait"], { ...body, timeout: timeout - 200 });
+      return act(tabId, () => callPage(tabId, ["wait"], { ...body, timeout: timeout - 500 }));
     case "POST eval":
       return evaluate(tabId, body);
     case "POST network":
@@ -112,11 +154,15 @@ async function route(method: string, path: string, context: Context): Promise<un
   const [root, first, second, ...rest] = path.split("/").slice(1).map(decodeURIComponent);
   if (!rest.length && root === "tabs") {
     if (first === undefined) {
-      if (method === "GET") return (await chrome.tabs.query({})).map(describe);
-      if (method === "POST") return describe(await openTab(context.body.url));
-    } else if (/^\d+$/.test(first)) {
-      const tabId = Number(first);
-      await getTab(tabId);
+      if (method === "GET") return Promise.all((await chrome.tabs.query({})).map(describe));
+      if (method === "POST") {
+        const tab = await openTab(context.body.url);
+        await setCurrentTab(tab.id!);
+        return describe(tab);
+      }
+    } else if (first === "current" || /^\d+$/.test(first)) {
+      const tabId = first === "current" ? await currentTab() : Number(first);
+      if (tabId === undefined) throw new HttpError(409, "there's no current tab; open a page first");
       return tabRoute(method, tabId, second ?? "", context);
     }
   }

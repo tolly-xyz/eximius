@@ -13,6 +13,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     module.addOptions("build_options", options);
+    // `bun run build` makes this from the extension.
+    module.addAnonymousImport("extension.tar", .{ .root_source_file = b.path(".output/extension.tar") });
 
     const exe = b.addExecutable(.{ .name = "zaty", .root_module = module });
     b.installArtifact(exe);

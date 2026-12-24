@@ -37,7 +37,7 @@ export default defineBackground(() => {
   // Either event starts the service worker, which is all we need from them.
   chrome.runtime.onStartup.addListener(connect);
   chrome.runtime.onInstalled.addListener(connect);
-  // Keeps trying after a failure, for example until zatypota is installed.
+  // Keeps trying after a failure.
   chrome.alarms.create("connect", { periodInMinutes: 0.5 });
   chrome.alarms.onAlarm.addListener(connect);
 

@@ -1,83 +1,58 @@
 const std = @import("std");
 const Io = std.Io;
 
-const config = @import("config.zig");
 const Bridge = @import("bridge.zig").Bridge;
 const Server = @import("server.zig").Server;
-const install = @import("install.zig");
+const profiles = @import("profile.zig");
+const launcher = @import("launcher.zig");
+const cli = @import("cli.zig");
 
-const usage =
-    \\Drive a browser over HTTP. The browser starts zatypota itself; you only
-    \\need to register it.
-    \\
-    \\  zaty install                        register with installed browsers
-    \\  zaty install --user-data-dir DIR    register with one browser profile
-    \\  zaty token                          print the API token
-    \\  zaty --version
-    \\
-    \\Set ZATY_PORT in the browser's environment to change the port (42069).
-    \\Set ZATY_CONFIG_DIR, there and in your shell, to move the token.
-    \\
-;
+// In release builds too, so that `zaty logs` has something to show.
+pub const std_options: std.Options = .{ .log_level = .info };
 
 pub fn main(init: std.process.Init) !void {
-    const io = init.io;
-    const arena = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(arena);
-
-    var out_buffer: [4096]u8 = undefined;
-    var stdout: Io.File.Writer = .initStreaming(.stdout(), io, &out_buffer);
-    const out = &stdout.interface;
-
-    const command: []const u8 = if (args.len > 1) args[1] else "";
-    // Chrome passes the calling extension's origin as the first argument.
-    if (std.mem.startsWith(u8, command, "chrome-extension://")) return host(init, out);
-
-    if (std.mem.eql(u8, command, "install")) {
-        const dir: ?[]const u8 = switch (args.len) {
-            2 => null,
-            4 => if (std.mem.eql(u8, args[2], "--user-data-dir")) args[3] else std.process.fatal("unknown option {s}", .{args[2]}),
-            else => std.process.fatal("usage: zaty install [--user-data-dir DIR]", .{}),
-        };
-        install.install(io, arena, init.environ_map, dir, out) catch |err| switch (err) {
-            error.NoBrowserFound => std.process.fatal("no browser profile found; pass --user-data-dir DIR", .{}),
-            else => return err,
-        };
-        _ = try config.ensureToken(io, arena, init.environ_map);
-    } else if (std.mem.eql(u8, command, "token")) {
-        try out.print("{s}\n", .{&(try config.ensureToken(io, arena, init.environ_map))});
-    } else if (std.mem.eql(u8, command, "--version")) {
-        try out.print("{s}\n", .{@import("build_options").version});
-    } else {
-        try out.writeAll(usage);
-        try out.flush();
-        if (command.len > 0 and !std.mem.eql(u8, command, "--help")) std.process.exit(2);
-    }
-    try out.flush();
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    // Browsers pass the calling extension's origin as the first argument.
+    if (args.len > 1 and std.mem.startsWith(u8, args[1], "chrome-extension://")) return host(init);
+    return cli.run(init, args[1..]);
 }
 
-fn host(init: std.process.Init, out: *Io.Writer) !void {
+/// The native messaging host, which the browser starts and stops.
+fn host(init: std.process.Init) !void {
     const io = init.io;
-    var bridge: Bridge = .{ .io = io, .gpa = init.gpa, .out = out };
+    const arena = init.arena.allocator();
+    var out_buffer: [64 * 1024]u8 = undefined;
+    var stdout: Io.File.Writer = .initStreaming(.stdout(), io, &out_buffer);
+    var bridge: Bridge = .{ .io = io, .gpa = init.gpa, .out = &stdout.interface };
 
-    const port = config.port(init.environ_map) catch
-        return fatal(&bridge, "ZATY_PORT isn't a port number", .{});
-    const token = config.ensureToken(io, init.arena.allocator(), init.environ_map) catch |err|
-        return fatal(&bridge, "couldn't read or create the API token: {t}", .{err});
+    const dir = init.environ_map.get(launcher.profile_env) orelse
+        return fail(&bridge, null, "this browser wasn't started with `zaty open`", .{});
+    const profile: profiles.Profile = .{
+        .name = std.fs.path.basename(dir),
+        .dirs = undefined, // the browser may have a different HOME, so use saved paths
+        .dir = dir,
+    };
+    const launch = profile.launch(io, arena) catch |err| return fail(&bridge, profile, "couldn't read launch.json: {t}", .{err});
+    const token = profile.token(io, arena) catch |err| return fail(&bridge, profile, "couldn't read the token: {t}", .{err});
 
-    const address: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
     // Reusing the address lets us restart without waiting for old connections to
     // expire. It also lets two hosts share a port and split its requests, so
     // check for another one first.
-    if (address.connect(io, .{ .mode = .stream })) |other| {
-        other.close(io);
-        return fatal(&bridge, "port {d} is already in use; give this browser its own ZATY_PORT", .{port});
-    } else |_| {}
+    if (profiles.listening(io, launch.port)) return fail(&bridge, profile, "port {d} is already in use", .{launch.port});
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(launch.port) };
     var listener = address.listen(io, .{ .reuse_address = true }) catch |err|
-        return fatal(&bridge, "couldn't listen on 127.0.0.1:{d}: {t}", .{ port, err });
-    try bridge.send(.{ .listening = port });
+        return fail(&bridge, profile, "couldn't listen on 127.0.0.1:{d}: {t}", .{ launch.port, err });
+    try bridge.send(.{ .listening = launch.port });
+    std.log.info("listening on 127.0.0.1:{d}", .{launch.port});
 
-    var server: Server = .{ .io = io, .gpa = init.gpa, .bridge = &bridge, .token = token };
+    var server: Server = .{
+        .io = io,
+        .gpa = init.gpa,
+        .bridge = &bridge,
+        .token = token,
+        .plugins = launch.plugins,
+        .extension_plugins = try profile.path(arena, "extension/plugins"),
+    };
     _ = try io.concurrent(Server.run, .{ &server, &listener });
 
     var in_buffer: [64 * 1024]u8 = undefined;
@@ -87,15 +62,19 @@ fn host(init: std.process.Init, out: *Io.Writer) !void {
     std.process.exit(0);
 }
 
-/// Tells the extension why we're quitting, so that its popup can show it.
-fn fatal(bridge: *Bridge, comptime format: []const u8, args: anytype) !void {
+/// Reports a startup problem to the log, `zaty open` and the extension's popup.
+fn fail(bridge: *Bridge, profile: ?profiles.Profile, comptime format: []const u8, args: anytype) !void {
     const reason = try std.fmt.allocPrint(bridge.gpa, format, args);
+    std.log.err("{s}", .{reason});
+    if (profile) |p| p.setFailure(bridge.io, bridge.gpa, reason) catch {};
     try bridge.send(.{ .fatal = reason });
     std.process.exit(1);
 }
 
 test {
     _ = @import("bridge.zig");
-    _ = @import("config.zig");
+    _ = @import("cli.zig");
+    _ = @import("launcher.zig");
+    _ = @import("profile.zig");
     _ = @import("server.zig");
 }

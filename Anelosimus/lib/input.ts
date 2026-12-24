@@ -119,12 +119,23 @@ export async function type(tabId: number, text: string) {
   }
 }
 
-export async function click(tabId: number, x: number, y: number) {
-  const mouse = (type: string, extra: object = {}) =>
-    cdp(tabId, "Input.dispatchMouseEvent", { type, x, y, ...extra });
-  await mouse("mouseMoved");
-  await mouse("mousePressed", { button: "left", buttons: 1, clickCount: 1 });
-  await mouse("mouseReleased", { button: "left", clickCount: 1 });
+export const move = (tabId: number, x: number, y: number) =>
+  cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+
+export async function click(
+  tabId: number,
+  x: number,
+  y: number,
+  button: "left" | "right" = "left",
+  count = 1,
+) {
+  await move(tabId, x, y);
+  const buttons = button === "left" ? 1 : 2;
+  for (let clickCount = 1; clickCount <= count; clickCount++) {
+    const event = { x, y, button, clickCount };
+    await cdp(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", buttons, ...event });
+    await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", ...event });
+  }
 }
 
 export const wheel = (tabId: number, x: number, y: number, deltaX: number, deltaY: number) =>

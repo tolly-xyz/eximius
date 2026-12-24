@@ -7,9 +7,52 @@ import { HttpError } from "./errors";
 
 const attached = new Map<number, Promise<void>>();
 
+export type Dialog = { type: string; message: string; defaultPrompt?: string };
+const dialogs = new Map<number, Dialog>();
+const dialogListeners = new Set<(tabId: number) => void>();
+
 chrome.debugger.onDetach.addListener(({ tabId }) => {
-  if (tabId !== undefined) attached.delete(tabId);
+  if (tabId === undefined) return;
+  attached.delete(tabId);
+  dialogs.delete(tabId);
 });
+
+chrome.debugger.onEvent.addListener(({ tabId }, event, params: any) => {
+  if (tabId === undefined) return;
+  if (event === "Page.javascriptDialogOpening") {
+    const { type, message, defaultPrompt } = params;
+    dialogs.set(tabId, { type, message, defaultPrompt: defaultPrompt || undefined });
+    for (const listener of dialogListeners) listener(tabId);
+  } else if (event === "Page.javascriptDialogClosed") dialogs.delete(tabId);
+});
+
+export const openDialog = (tabId: number) => dialogs.get(tabId);
+
+const dialogError = ({ type, message }: Dialog) =>
+  new HttpError(409, `the page is showing a dialog (${type}: ${JSON.stringify(message)}); answer it first`);
+
+/**
+ * A dialog freezes its page, so anything waiting for the page would hang. This
+ * fails instead.
+ */
+export async function unlessDialog<T>(tabId: number, work: () => Promise<T>): Promise<T> {
+  const open = dialogs.get(tabId);
+  if (open) throw dialogError(open);
+  let listener: (id: number) => void;
+  const interrupted = new Promise<never>((_, reject) => {
+    listener = (id) => {
+      if (id === tabId) reject(dialogError(dialogs.get(id)!));
+    };
+    dialogListeners.add(listener);
+  });
+  const working = work();
+  working.catch(() => {}); // it may fail after we've stopped listening
+  try {
+    return await Promise.race([working, interrupted]);
+  } finally {
+    dialogListeners.delete(listener!);
+  }
+}
 
 export function attach(tabId: number): Promise<void> {
   let ready = attached.get(tabId);
@@ -37,6 +80,7 @@ export function attach(tabId: number): Promise<void> {
         "Emulation.setFocusEmulationEnabled",
         { enabled: true },
       );
+      await chrome.debugger.sendCommand({ tabId }, "Page.enable"); // for dialogs
     })();
     attached.set(tabId, ready);
     ready.catch(() => attached.delete(tabId));

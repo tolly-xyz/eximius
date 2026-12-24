@@ -6,7 +6,8 @@ export default defineUnlistedScript(() => {
   const scope = globalThis as any;
   if (scope.zaty) return;
 
-  type Target = { ref?: string; selector?: string };
+  /** A ref from a snapshot, such as "e12", or a CSS selector. */
+  type Target = { target?: string };
 
   const refs = new Map<string, WeakRef<Element>>();
   const refOf = new WeakMap<Element, string>();
@@ -22,18 +23,33 @@ export default defineUnlistedScript(() => {
     return id;
   }
 
-  function find({ ref, selector }: Target): Element {
-    if (ref) {
-      const element = refs.get(ref)?.deref();
+  function find({ target }: Target): Element {
+    if (!target) throw new Error("target is required");
+    if (/^e\d+$/.test(target)) {
+      const element = refs.get(target)?.deref();
       if (!element?.isConnected)
-        throw new Error(`${ref} is no longer on the page; take a new snapshot`);
+        throw new Error(`${target} isn't on the page any more; take a new snapshot`);
       return element;
     }
-    if (!selector) throw new Error("ref or selector is required");
-    const matches = [...document.querySelectorAll(selector)];
-    if (!matches.length) throw new Error(`nothing matches ${selector}`);
+    let matches: Element[];
+    try {
+      matches = [...document.querySelectorAll(target)];
+    } catch {
+      throw new Error(`${target} is neither a ref nor a valid CSS selector`);
+    }
+    if (!matches.length) throw new Error(`nothing matches ${target}`);
     return matches.find(visible) ?? matches[0];
   }
+
+  // Fields that were filled with something that shouldn't be read back.
+  const secrets = new WeakSet<Element>();
+  const markSecret = () => {
+    let element = document.activeElement;
+    while (element) {
+      secrets.add(element);
+      element = chrome.dom.openOrClosedShadowRoot(element as HTMLElement)?.activeElement ?? null;
+    }
+  };
 
   const visible = (element: Element) =>
     element.checkVisibility({ visibilityProperty: true, opacityProperty: false });
@@ -43,6 +59,7 @@ export default defineUnlistedScript(() => {
 
   const ROLES: Record<string, string> = {
     A: "link",
+    OPTION: "option",
     BUTTON: "button",
     SELECT: "combobox",
     TEXTAREA: "textbox",
@@ -62,10 +79,11 @@ export default defineUnlistedScript(() => {
     checkbox: "checkbox",
     radio: "radio",
     range: "slider",
+    file: "file input",
   };
   const INTERACTIVE = new Set(
-    "button link textbox combobox checkbox radio slider switch tab menuitem option searchbox".split(" "),
-  );
+    "button link textbox combobox checkbox radio slider switch tab menuitem searchbox".split(" "),
+  ).add("file input");
 
   function roleOf(element: Element): string | undefined {
     const explicit = element.getAttribute("role");
@@ -91,8 +109,11 @@ export default defineUnlistedScript(() => {
     );
   }
 
-  /** The page as an indented outline, with a ref for anything you can act on. */
-  function snapshot(): string {
+  /**
+   * The page as an indented outline, with a ref for anything you can act on. With
+   * `find`, only the lines around some text.
+   */
+  function snapshot({ target, find: wanted }: Target & { find?: string } = {}): string {
     const lines: string[] = [];
     const quote = (text: string) =>
       JSON.stringify(text.length > 300 ? `${text.slice(0, 300)}…` : text);
@@ -117,7 +138,8 @@ export default defineUnlistedScript(() => {
         const interactive = INTERACTIVE.has(role);
         let name = nameOf(node);
         const leaf = interactive || role === "heading";
-        if (!name && leaf) name = squash((node as HTMLElement).innerText);
+        const secret = secrets.has(node);
+        if (!name && leaf && !secret && role !== "textbox") name = squash((node as HTMLElement).innerText);
 
         let line = `${indent}- ${role}`;
         if (name) line += ` ${quote(name)}`;
@@ -127,28 +149,40 @@ export default defineUnlistedScript(() => {
           node instanceof HTMLTextAreaElement ||
           node instanceof HTMLSelectElement
         ) {
-          if (node.type === "password") line += node.value ? " (filled)" : "";
+          if (node.type === "password" || secret) line += node.value ? " (filled)" : "";
           else if (role === "checkbox" || role === "radio")
             line += (node as HTMLInputElement).checked ? " (checked)" : "";
+          else if (node instanceof HTMLSelectElement)
+            line += ` value=${quote(squash(node.selectedOptions[0]?.label))} options=${quote([...node.options].map((option) => squash(option.label)).join(" | "))}`;
           else if (node.value) line += ` value=${quote(node.value)}`;
-        }
+        } else if (secret) line += " (filled)";
         if ((node as HTMLButtonElement).disabled || node.getAttribute("aria-disabled") === "true")
           line += " (disabled)";
         lines.push(line);
-        if (leaf && role !== "textbox") return;
+        // Form fields' children only repeat their value.
+        if (secret || node instanceof HTMLTextAreaElement || (leaf && role !== "textbox")) return;
         childDepth++;
       }
       const root = chrome.dom.openOrClosedShadowRoot(node as HTMLElement);
       for (const child of (root ?? node).childNodes) walk(child, childDepth);
     }
 
-    walk(document.body, 0);
-    return lines.join("\n");
+    walk(target ? find({ target }) : document.body, 0);
+    if (!wanted) return lines.join("\n");
+
+    const keep = new Set<number>();
+    lines.forEach((line, i) => {
+      if (line.toLowerCase().includes(wanted.toLowerCase()))
+        for (let near = i - 2; near <= i + 2; near++) keep.add(near);
+    });
+    if (!keep.size) throw new Error(`${JSON.stringify(wanted)} isn't on the page`);
+    return lines
+      .flatMap((line, i) => (keep.has(i) ? [line] : keep.has(i - 1) ? ["…"] : []))
+      .join("\n");
   }
 
   function text(target: Target): string {
-    const element =
-      target.ref || target.selector ? find(target) : document.body;
+    const element = target.target ? find(target) : document.body;
     return (element as HTMLElement).innerText ?? element.textContent ?? "";
   }
 
@@ -176,12 +210,60 @@ export default defineUnlistedScript(() => {
     return { x, y };
   }
 
-  /** Selects a field's current content, so that typing replaces it. */
-  function selectContent(target: Target) {
+  /**
+   * Selects a field's current content, so that typing replaces it. Says whether
+   * there was any.
+   */
+  function selectContent(target: Target): boolean {
     const element = find(target);
-    if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement)
+    if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
       element.select();
-    else getSelection()?.selectAllChildren(element);
+      return element.value !== "";
+    }
+    getSelection()?.selectAllChildren(element);
+    return element.textContent !== "";
+  }
+
+  /**
+   * Focuses a drop-down and says how many options to move by. Setting the value
+   * from here would fire events that the page can tell from a user's.
+   */
+  function selectSteps({ target, option }: Target & { option: string }): number {
+    const element = find({ target });
+    if (!(element instanceof HTMLSelectElement))
+      throw new Error("not a <select>; click it and then the option instead");
+    if (element.multiple) throw new Error("multiple-choice lists aren't supported; click the options");
+    const usable = [...element.options].filter(
+      (option) => !option.disabled && !(option.parentElement as HTMLOptGroupElement).disabled,
+    );
+    const wanted =
+      usable.find(({ label }) => squash(label) === squash(option)) ??
+      usable.find(({ value }) => value === option);
+    if (!wanted) throw new Error(`no option ${JSON.stringify(option)}`);
+    element.focus();
+    const from = usable.indexOf(element.selectedOptions[0]);
+    return usable.indexOf(wanted) - from;
+  }
+
+  /**
+   * Where a file input is, as child indexes from the top of the document. The
+   * debugger can follow them without us marking the element.
+   */
+  function filePath(target: Target): (number | "shadow")[] {
+    let element = find(target);
+    if (element instanceof HTMLLabelElement && element.control) element = element.control;
+    if (!(element instanceof HTMLInputElement) || element.type !== "file")
+      throw new Error("not a file input");
+    const path: (number | "shadow")[] = [];
+    for (let node: Element = element; ; ) {
+      const parent = node.parentNode as ParentNode & Node;
+      path.unshift([...parent.children].indexOf(node));
+      if (parent === document) return path;
+      if (parent instanceof ShadowRoot) {
+        path.unshift("shadow");
+        node = parent.host;
+      } else node = parent as Element;
+    }
   }
 
   type Condition = { selector?: string; text?: string; url?: string; gone?: boolean; timeout?: number };
@@ -221,12 +303,17 @@ export default defineUnlistedScript(() => {
     snapshot,
     text,
     locate,
+    markSecret,
     selectContent,
+    selectSteps,
+    filePath,
     wait,
     sleep,
     click: ask("click"),
+    hover: ask("hover"),
     type: ask("type"),
     press: ask("press"),
+    select: ask("select"),
     scroll: ask("scroll"),
   };
 });

@@ -1,7 +1,7 @@
-// Drives a real browser through zatypota. Needs a built extension and host, a
-// display (or xvfb-run), and Chromium or Chrome for Testing in $BROWSER.
+// Drives a real browser with zaty. Needs a build, Chromium (or $BROWSER) and,
+// unless HEADLESS is set, a display or xvfb-run.
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect } from "node:net";
@@ -9,8 +9,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
-const extension = join(root, ".output/chrome-mv3");
-const bin = (name) => join(root, "zig-out/bin", name);
+const zatyPath = join(root, "zig-out/bin/zaty");
+const headless = Boolean(process.env.HEADLESS);
 const dir = mkdtempSync(join(tmpdir(), "zaty-e2e-"));
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const listen = (server) =>
@@ -24,8 +24,21 @@ const freePort = async () => {
 
 const port = await freePort();
 const closed = await freePort();
-const env = { ...process.env, ZATY_CONFIG_DIR: join(dir, "config"), ZATY_PORT: String(port) };
-
+const env = {
+  ...process.env,
+  XDG_CONFIG_HOME: join(dir, "config"),
+  XDG_DATA_HOME: join(dir, "data"),
+  ZATY_PROFILE: "main",
+};
+const config = join(dir, "config/zatypota");
+const data = join(dir, "data/zatypota/profiles");
+const profile = (name, settings) =>
+  writeFileSync(join(config, `profiles/${name}.json`), JSON.stringify({
+    browser: process.env.BROWSER, flags: process.env.BROWSER_FLAGS?.split(" "), headless, ...settings,
+  }));
+mkdirSync(join(config, "profiles"), { recursive: true });
+mkdirSync(join(config, "plugins"));
+profile("main", { port });
 const reports = [];
 const site = createServer(async (req, res) => {
   if (req.url === "/ports") return res.end(JSON.stringify({ host: port, closed }));
@@ -46,34 +59,30 @@ const site = createServer(async (req, res) => {
     <button onclick="document.title = 'clicked ' + document.querySelector('#name').value">Go</button>
     <div style="position: relative; width: 100px"><button id=under>Under</button>
     <div style="position: absolute; inset: 0; background: red">cover</div></div>
-    <button onclick="fetch('/data.json')">Fetch</button><p hidden>secret</p>
+    <button onclick="fetch('/data.json')">Fetch</button>
+    <button onclick="document.title = 'said ' + confirm('Sure?')">Ask</button>
+    <button ondblclick="document.title = 'double'" oncontextmenu="document.title = 'right'">Mouse</button>
+    <p id=hover onmouseenter="document.title = 'hovered'">Hover me</p>
+    <a href="/next">Next</a> <a href="/popup" target=_blank rel=opener>Popup</a>
+    <form onsubmit="document.title = 'signed in as ' + document.querySelector('#user').value; return false">
+      <input id=user aria-label=User><input id=pass type=password aria-label=Password><button hidden></button></form>
+    <select aria-label=Color onchange="document.title = event.isTrusted + ' ' + this.value">
+      <option value=r>Red<option value=g disabled>Green<option value=b>Blue</select>
+    <input type=file aria-label=File onchange="this.files[0].text().then((t) => (document.title = event.isTrusted + ' ' + t))"><p hidden>secret</p>
     <script>const pageVariable = 7</script><div style="height: 5000px">`);
 });
 const home = `http://127.0.0.1:${await listen(site)}`;
 
-execFileSync(bin("zaty"), ["install", "--user-data-dir", join(dir, "profile")], { env });
-const token = execFileSync(bin("zaty"), ["token"], { env }).toString().trim();
-
-const start = () => spawn(process.env.BROWSER ?? "chromium", [
-  `--user-data-dir=${join(dir, "profile")}`,
-  `--load-extension=${extension}`,
-  "--no-first-run",
-  ...(process.env.BROWSER_FLAGS?.split(" ") ?? []),
-  "about:blank",
-], { env, stdio: "ignore" });
-let browser = start();
-const stop = async () => {
-  const exited = new Promise((done) => browser.on("exit", done));
-  browser.kill();
-  await Promise.race([exited, sleep(3000)]);
-};
-const waitForHost = async () => {
-  for (let i = 0; i < 100; i++) {
-    if (await api("GET", "/tabs").then(({ status }) => status === 200, () => false)) return;
-    await sleep(100);
-  }
-  throw new Error("zatypota never started listening");
-};
+/** Runs zaty, and returns what it prints. Fails if it does. */
+const zatyWith = (input, ...args) =>
+  new Promise((done, fail) => {
+    const child = execFile(zatyPath, args, { env }, (error, stdout, stderr) =>
+      error ? fail(new Error(stderr.trim() || error.message)) : done(stdout.trimEnd()));
+    child.stdin.on("error", () => {}); // it may exit without reading
+    child.stdin.end(input);
+  });
+const zaty = (...args) => zatyWith("", ...args);
+let token;
 
 async function api(method, path, body, headers = {}) {
   const response = await fetch(`http://127.0.0.1:${port}${path}`, {
@@ -100,13 +109,10 @@ const raw = (...lines) =>
     socket.on("error", () => {});
     socket.on("close", () => done(received));
   });
-// Unique, so that runs with different browsers can overlap.
-const plugin = `e2e-${process.pid}`;
+const plugin = "e2e";
 /** Installs a plugin for the length of a test. */
 async function withPlugin(source, test) {
-  const plugins = join(extension, "plugins");
-  const file = join(plugins, `${plugin}.js`);
-  mkdirSync(plugins, { recursive: true });
+  const file = join(config, `plugins/${plugin}.js`);
   try {
     writeFileSync(file, source);
     await test((source) => writeFileSync(file, source));
@@ -125,7 +131,7 @@ const tests = {
     assert.equal(await raw("GET / HTTP/1.1", host, auth, "Origin: https://evil.example"), "");
     assert.equal(await raw("GET / HTTP/1.1", host, auth, "Sec-Fetch-Site: cross-site"), "");
     assert.equal(await raw("GET / HTTP/1.1", `Host: evil.example:${port}`, auth), "");
-    assert.equal(statSync(join(dir, "config/token")).mode & 0o777, 0o600);
+    assert.equal(statSync(join(data, "main/token")).mode & 0o777, 0o600);
   },
 
   async "mistakes get useful errors"() {
@@ -156,15 +162,15 @@ const tests = {
     assert.match(snapshot, /- heading "Hello \/form"/);
     assert.match(snapshot, /- textbox "Name" \[e\d+\] value="old"/);
     assert.doesNotMatch(snapshot, /secret/);
-    assert.match(await ok("GET", `${tab}/text?selector=h1`), /^Hello/);
+    assert.match(await ok("GET", `${tab}/text?target=h1`), /^Hello/);
 
     const [, input] = snapshot.match(/textbox "Name" \[(e\d+)\]/);
     const [, go] = snapshot.match(/button "Go" \[(e\d+)\]/);
-    await ok("POST", `${tab}/type`, { ref: input, text: "Héllo, World! 🕷", clear: true });
-    await ok("POST", `${tab}/click`, { ref: go });
+    await ok("POST", `${tab}/type`, { target: input, text: "Héllo, World! 🕷", clear: true });
+    await ok("POST", `${tab}/click`, { target: go });
     assert.equal((await ok("GET", tab)).title, "clicked Héllo, World! 🕷");
 
-    const covered = await api("POST", `${tab}/click`, { selector: "#under" });
+    const covered = await api("POST", `${tab}/click`, { target: "#under" });
     assert.equal(covered.status, 422);
     assert.match(covered.data.error, /covered by <div> cover/);
 
@@ -184,8 +190,8 @@ const tests = {
   async "network responses can be captured"() {
     const { id } = await ok("POST", "/tabs", { url: `${home}/net` });
     await ok("POST", `/tabs/${id}/network`, { match: "data.json" });
-    const [, ref] = (await ok("GET", `/tabs/${id}/snapshot`)).match(/button "Fetch" \[(e\d+)\]/);
-    await ok("POST", `/tabs/${id}/click`, { ref });
+    const [, target] = (await ok("GET", `/tabs/${id}/snapshot`)).match(/button "Fetch" \[(e\d+)\]/);
+    await ok("POST", `/tabs/${id}/click`, { target });
     await sleep(500);
     const [entry] = await ok("GET", `/tabs/${id}/network`);
     assert.equal(entry.status, 200);
@@ -225,8 +231,8 @@ const tests = {
     const text = "Hello, World! 🕷\n\nüber #tag @name";
     await withPlugin(`// @action send ${home}/observer
       zaty.actions.send = async ({ text }) => {
-        await zaty.type({ selector: "#editor", text });
-        await zaty.click({ selector: "#send" });
+        await zaty.type({ target: "#editor", text });
+        await zaty.click({ target: "#send" });
         while (document.title !== "reported") await zaty.sleep(50);
         return "sent";
       };`, async () => {
@@ -244,6 +250,8 @@ const tests = {
     assert.deepEqual(seen.visibility, ["visible"]);
     assert.equal(seen.focus, true);
     assert.equal(seen.webdriver, false);
+    assert.doesNotMatch(seen.userAgent, /Headless/);
+    assert.ok(seen.screen >= 1000);
     assert.equal(seen.stackRead, false);
     assert.equal(seen.paused, false);
     assert.ok(seen.clickOffset >= seen.windowY + seen.toolbar - 10, "click ignores the toolbar");
@@ -252,26 +260,120 @@ const tests = {
     assert.equal((await ok("GET", "/tabs")).length, before, "the plugin's tab is closed");
   },
 
-  async "a second browser can't take over the port"() {
-    const second = spawn(bin("zaty"), ["chrome-extension://test/"], { env });
-    let output = "";
-    second.stdout.on("data", (chunk) => (output += chunk));
-    const [code] = await new Promise((done) => second.on("exit", (...args) => done(args)));
-    assert.equal(code, 1);
-    assert.match(output, /"fatal":"port \d+ is already in use/);
+  async "an agent can use a page from the command line"() {
+    assert.equal(await zaty("goto", `${home}/cli`), `/cli\n${home}/cli`);
+    const snapshot = await zaty("snapshot");
+    const ref = (name) => snapshot.match(new RegExp(`"${name}" \\[(e\\d+)\\]`))[1];
+    const title = async (...args) => (await zaty(...args)).split("\n")[0];
+
+    assert.match(snapshot, /combobox "Color" \[e\d+\] value="Red" options="Red \| Green \| Blue"/);
+    assert.match(await zaty("find", "hover ME"), /^…?\n?[^]*Hover me/);
+    assert.ok((await zaty("find", "hover ME")).length < snapshot.length / 2);
+    await assert.rejects(zaty("find", "nowhere"), /isn't on the page/);
+    assert.equal(await zaty("snapshot", "h1"), '- heading "Hello /cli"');
+
+    await zaty("fill", ref("Name"), "Ann");
+    assert.equal(await title("click", ref("Go")), "clicked Ann");
+    assert.equal(await title("click", ref("Mouse"), "--double"), "double");
+    assert.equal(await title("click", ref("Mouse"), "--right"), "right");
+    await zaty("press", "Escape");
+    assert.equal(await title("hover", "#hover"), "hovered");
+    assert.equal(await title("select", ref("Color"), "Blue"), "true b");
+    await assert.rejects(zaty("select", ref("Color"), "Green"), /no option/);
+    writeFileSync(join(dir, "note.txt"), "file content");
+    assert.equal(await title("upload", ref("File"), join(dir, "note.txt")), "true file content");
+    await assert.rejects(zaty("click", "e9999"), /take a new snapshot/);
+    await assert.rejects(zaty("click", "<nope>"), /neither a ref nor a valid CSS selector/);
+
+    const point = JSON.parse(await zaty("eval",
+      "scrollTo(0, 0); const r = document.querySelector('button').getBoundingClientRect(); [r.x + 5, r.y + 5]"));
+    await zaty("fill", ref("Name"), "point");
+    assert.equal(await title("click", ...point.map(String)), "clicked point");
+
+    const file = join(dir, "page.jpg");
+    await zaty("screenshot", file);
+    assert.equal(readFileSync(file).subarray(0, 2).toString("hex"), "ffd8");
   },
 
-  async "a restarted browser gets its port back"() {
-    await stop();
+  async "dialogs are reported instead of hanging"() {
+    await zaty("goto", `${home}/dialog`);
+    await assert.rejects(zaty("click", "button[onclick*=confirm]"), /dialog \(confirm: "Sure\?"\)/);
+    await assert.rejects(zaty("snapshot"), /answer it first/);
+    assert.match(await zaty("dialog"), /"message":"Sure\?"/);
+    assert.match(await zaty("dialog", "accept"), /^said true/);
+    await assert.rejects(zaty("dialog", "accept"), /isn't showing a dialog/);
+  },
+
+  async "secrets stay out of sight"() {
+    await zaty("goto", `${home}/login`);
+    await zatyWith("hunter2-user\n", "fill", "#user", "--secret");
+    const result = await zatyWith("hunter2-pass\n", "fill", "#pass", "--secret", "--submit");
+    assert.match(result, /^signed in as hunter2-user\n/); // the page may do what it likes with it
+    const snapshot = await zaty("snapshot");
+    assert.match(snapshot, /textbox "User" \[e\d+\] \(filled\)/);
+    assert.match(snapshot, /textbox "Password" \[e\d+\] \(filled\)/);
+    assert.doesNotMatch(snapshot, /hunter2/);
+    assert.equal(await zaty("eval", "document.querySelector('#pass').value"), '"hunter2-pass"');
+    await assert.rejects(zaty("fill", "#pass", "visible", "--secret"), /stays out of the command/);
+    assert.doesNotMatch(readFileSync(join(data, "main/log"), "utf8"), /hunter2/);
+  },
+
+  async "commands follow links and tabs"() {
+    await zaty("goto", `${home}/links`);
+    const [, popup] = (await zaty("click", "a[target]")).match(/opened tab (\d+)/);
+    assert.match(await zaty("use", popup), /^\/popup/);
+    await zaty("close-tab");
+    await assert.rejects(zaty("snapshot"), /no current tab/);
+    await zaty("goto", `${home}/links`);
+    assert.match(await zaty("click", "a[href='/next']"), /^\/next\n/);
+    assert.match(await zaty("back"), /^\/links\n/);
+    assert.match(await zaty("wait", "Hello"), /^\/links\n/);
+    await assert.rejects(zaty("wait", "never", "--timeout", "1000"), /timed out waiting for never/);
+  },
+
+  async "profiles run side by side"() {
+    // Not left to zaty, because runs of this test may overlap.
+    profile("other", { port: await freePort(), headless: true, sites: ["localhost"] });
+    const opened = await zaty("open", "other");
+    const otherPort = Number(opened.match(/:(\d+)\n/)[1]);
+    assert.notEqual(otherPort, port);
+    assert.match(await zaty("list"), new RegExp(`main +port ${port} [^]*other +port ${otherPort}  headless`));
+    assert.notEqual(readFileSync(join(data, "main/extension-secret"), "utf8"), readFileSync(join(data, "other/extension-secret"), "utf8"));
+    await assert.rejects(zaty("open", "other", "--headed"), /already running headless/);
+    await assert.rejects(zaty("open", "third", "--port", String(port)), /already in use/);
+    await assert.rejects(zaty("open", "third", "--user-data-dir", join(data, "other/browser")), /already using/);
+
+    // `other` may only use localhost, which 127.0.0.1 isn't.
+    await assert.rejects(zaty("-p", "other", "goto", `${home}/x`), /isn't one of this profile's allowed sites/);
+    const local = home.replace("127.0.0.1", "localhost");
+    await zaty("-p", "other", "goto", `${local}/x`);
+    await zaty("-p", "other", "eval", `location.href = ${JSON.stringify(`${home}/evil`)}`);
+    await sleep(500);
+    await assert.rejects(zaty("-p", "other", "snapshot"), /allowed sites/);
+    assert.doesNotMatch(await zaty("-p", "other", "tabs"), /\/evil {2}http/);
+    await zaty("close", "other");
+    assert.match(await zaty("list"), /other +not running/);
+    await assert.rejects(zaty("-p", "other", "tabs"), /zaty open other/);
+  },
+
+  async "a reopened browser keeps its port, token and cookies"() {
+    await zaty("goto", home);
+    await zaty("eval", "document.cookie = 'kept=yes; max-age=1000'", "--main");
+    await zaty("close");
     await assert.rejects(api("GET", "/"));
-    browser = start();
-    await waitForHost();
+    assert.match(await zaty("open", home), new RegExp(`:${port}\\n`));
+    await ok("GET", "/tabs");
+    assert.equal(await zaty("eval", "document.cookie"), '"kept=yes"');
+    assert.match(await zaty("open"), /already running/);
+    assert.match(await zaty("env"), new RegExp(`ZATY_TOKEN=${token}`));
+    assert.match(await zaty("logs"), /POST \/tabs 200/);
   },
 };
 
 let failures = 0;
 try {
-  await waitForHost();
+  await zaty("open");
+  token = readFileSync(join(data, "main/token"), "utf8");
   for (const [name, test] of Object.entries(tests)) {
     const start = Date.now();
     let timer;
@@ -291,6 +393,7 @@ try {
   failures++;
   console.log(error.stack);
 }
-await stop();
+await zaty("close").catch(() => {});
+await zaty("close", "other").catch(() => {});
 rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 process.exit(failures ? 1 : 0);

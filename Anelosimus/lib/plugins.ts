@@ -1,11 +1,11 @@
 /**
- * A plugin is a script in the extension's plugins/ directory. A comment at the
- * top names its actions and the page each one runs on:
+ * A plugin is a script that zatypota copies from ~/.config/zatypota/plugins into
+ * the extension's plugins/ directory whenever it changes. A comment at the top names its actions and the page each one runs on:
  *
  *     // @action send https://example.com/compose
  *
  * and the script defines them with `zaty.actions.send = async (args) => …`.
- * Files are read on every call, so edits don't need a reload.
+ * They're read on every call, so edits don't need a reload.
  */
 import { HttpError } from "./errors";
 import { callPage } from "./page";
@@ -37,11 +37,11 @@ export async function runPlugin(
   const source = await fetch(chrome.runtime.getURL(file), { cache: "no-store" }).then(
     (response) => response.text(),
     () => {
-      throw new HttpError(404, `no plugin at ${file}`);
+      throw new HttpError(404, `no plugin called ${name}`);
     },
   );
   const url = parseActions(source).get(action);
-  if (!url) throw new HttpError(404, `${file} has no "@action ${action}"`);
+  if (!url) throw new HttpError(404, `${name}.js has no "@action ${action}" line`);
 
   let tabId: number | undefined;
   const close = () => {

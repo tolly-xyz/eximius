@@ -28,9 +28,3 @@ web-ext.config.ts
 # zig
 zig-out
 .zig-cache
-
-# Browser profile
-chrome-profile
-
-# Your own plugins. Site-specific code belongs in its own repo.
-Anelosimus/public/plugins/

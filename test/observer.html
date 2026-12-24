@@ -36,6 +36,8 @@
   button.addEventListener("click", async () => {
     seen.newGlobals = Object.getOwnPropertyNames(window).filter((name) => !globals.has(name));
     seen.webdriver = navigator.webdriver;
+    seen.userAgent = navigator.userAgent;
+    seen.screen = screen.width;
     seen.stackRead = false;
     const error = new Error();
     Object.defineProperty(error, "stack", { get() { seen.stackRead = true; return ""; } });

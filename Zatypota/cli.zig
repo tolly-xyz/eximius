@@ -57,7 +57,7 @@ const commands = [_]Command{
     .{ .name = "dialog", .usage = "[accept [TEXT] | dismiss]", .help = "show or answer an alert, confirm or prompt", .max = 2, .run = dialog },
 
     .{ .name = "eval", .usage = "JAVASCRIPT", .help = "run code apart from the page's own scripts, or among them with --main", .min = 1, .max = 1, .options = &.{"main"}, .run = eval },
-    .{ .name = "network", .usage = "start [URL_PART] | show | stop", .help = "record the responses that the page gets", .min = 1, .max = 2, .run = network },
+    .{ .name = "network", .usage = "start [URL_PART] | show | stop", .help = "record responses, WebSocket messages and server-sent events; start before the page connects", .min = 1, .max = 2, .run = network },
     .{ .name = "run", .usage = "PLUGIN ACTION [NAME=VALUE...]", .help = "run a plugin; NAME=- reads stdin", .min = 2, .max = 100, .options = &.{"keep"}, .run = plugin },
     .{ .name = "call", .usage = "METHOD PATH [JSON|-]", .help = "make a raw API request", .min = 2, .max = 3, .run = call },
 };

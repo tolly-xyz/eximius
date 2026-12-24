@@ -1,4 +1,4 @@
-/** Records the responses a page receives, without touching its fetch or XHR. */
+/** Records the responses and messages a page receives, without touching its fetch or XHR. */
 import { cdp } from "./debugger";
 import { HttpError } from "./errors";
 
@@ -10,15 +10,49 @@ type Entry = {
   body?: string;
   base64?: boolean;
 };
+/** One WebSocket message or server-sent event. */
+type Message = {
+  /** missing if the socket was open before we started */
+  url?: string;
+  type: "websocket" | "eventsource";
+  direction: "received" | "sent";
+  /** a server-sent event's name */
+  event?: string;
+  body: string;
+  base64?: boolean;
+};
 type Capture = {
   match: string;
-  entries: Entry[];
+  entries: (Entry | Message)[];
   open: Map<string, Entry>;
   methods: Map<string, string>;
+  sockets: Map<string, string>;
+  dropped: number;
 };
 
-const LIMIT = 200;
+const RESPONSE_LIMIT = 200;
+const MESSAGE_LIMIT = 1000;
 const captures = new Map<number, Capture>();
+
+const isMessage = (entry: Entry | Message): entry is Message => "direction" in entry;
+
+/** Adds an entry. Busy sockets only push out other messages, never responses. */
+function record(capture: Capture, entry: Entry | Message) {
+  const { entries } = capture;
+  entries.push(entry);
+  const same = entries.filter((other) => isMessage(other) === isMessage(entry)).length;
+  if (same <= (isMessage(entry) ? MESSAGE_LIMIT : RESPONSE_LIMIT)) return;
+  entries.splice(entries.findIndex((other) => isMessage(other) === isMessage(entry)), 1);
+  capture.dropped++;
+}
+
+function recordFrame(capture: Capture, id: string, direction: Message["direction"], frame: any) {
+  const url = capture.sockets.get(id);
+  if (url === undefined ? capture.match : !url.includes(capture.match)) return;
+  const message: Message = { url, type: "websocket", direction, body: frame.payloadData };
+  if (frame.opcode !== 1) message.base64 = true;
+  record(capture, message);
+}
 
 chrome.debugger.onDetach.addListener(({ tabId }) => {
   if (tabId !== undefined) captures.delete(tabId);
@@ -51,22 +85,51 @@ chrome.debugger.onEvent.addListener(async ({ tabId }, event, data) => {
     } catch {
       // redirects and preflights have no body
     }
-    capture.entries.push(entry);
-    if (capture.entries.length > LIMIT) capture.entries.shift();
+    record(capture, entry);
+  } else if (event === "Network.webSocketCreated") {
+    capture.sockets.set(id, params.url);
+  } else if (event === "Network.webSocketFrameReceived") {
+    recordFrame(capture, id, "received", params.response);
+  } else if (event === "Network.webSocketFrameSent") {
+    recordFrame(capture, id, "sent", params.response);
+  } else if (event === "Network.webSocketClosed") {
+    capture.sockets.delete(id);
+  } else if (event === "Network.eventSourceMessageReceived") {
+    const url = capture.open.get(id)?.url;
+    if (url === undefined && capture.match) return;
+    record(capture, {
+      url,
+      type: "eventsource",
+      direction: "received",
+      event: params.eventName,
+      body: params.data,
+    });
   }
 });
 
 export async function startCapture(tabId: number, match: unknown = "") {
   if (typeof match !== "string") throw new HttpError(400, "match must be a string");
   await cdp(tabId, "Network.enable");
-  captures.set(tabId, { match, entries: [], open: new Map(), methods: new Map() });
+  captures.set(tabId, {
+    match,
+    entries: [],
+    open: new Map(),
+    methods: new Map(),
+    sockets: new Map(),
+    dropped: 0,
+  });
 }
 
-/** Returns what has been captured since the last call. */
-export function drainCapture(tabId: number): Entry[] {
+/**
+ * Returns what has been captured since the last call. If there was too much to
+ * keep, the first item says how much is missing.
+ */
+export function drainCapture(tabId: number): (Entry | Message | { dropped: number })[] {
   const capture = captures.get(tabId);
   if (!capture) throw new HttpError(409, "not capturing; POST to this URL first");
-  return capture.entries.splice(0);
+  const { dropped } = capture;
+  capture.dropped = 0;
+  return [...(dropped ? [{ dropped }] : []), ...capture.entries.splice(0)];
 }
 
 export async function stopCapture(tabId: number) {

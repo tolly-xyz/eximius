@@ -2,6 +2,7 @@
 // $BROWSER) and, unless HEADLESS is set, a display or xvfb-run.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect } from "node:net";
@@ -52,7 +53,18 @@ const site = createServer(async (req, res) => {
     res.setHeader("content-type", "application/json");
     return res.end('{"answer":42}');
   }
+  if (req.url === "/events") {
+    res.setHeader("content-type", "text/event-stream");
+    return res.write("event: price\ndata: 101\n\n"); // and stays open
+  }
   res.setHeader("content-type", "text/html");
+  if (req.url === "/live")
+    return res.end(`<title>live</title><script>
+      new EventSource("/events");
+      const socket = new WebSocket("ws://" + location.host + "/socket");
+      socket.onopen = () => socket.send("from page");
+      socket.onmessage = ({ data }) => { if (data === "last") document.title = "done"; };
+    </script>`);
   if (req.url === "/observer") return res.end(readFileSync(join(root, "test/observer.html")));
   res.end(`<title>${req.url}</title><h1>Hello ${req.url}</h1>
     <label>Name <input id=name value=old></label>
@@ -70,6 +82,18 @@ const site = createServer(async (req, res) => {
       <option value=r>Red<option value=g disabled>Green<option value=b>Blue</select>
     <input type=file aria-label=File onchange="this.files[0].text().then((t) => (document.title = event.isTrusted + ' ' + t))"><p hidden>secret</p>
     <script>const pageVariable = 7</script><div style="height: 5000px">`);
+});
+// Just enough of a WebSocket server. /socket?N sends N numbered messages.
+site.on("upgrade", (req, socket) => {
+  const accept = createHash("sha1")
+    .update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  const send = (opcode, data) => socket.write(Buffer.from([0x80 | opcode, data.length, ...Buffer.from(data)]));
+  const count = Number(req.url.split("?")[1] ?? 0);
+  for (let i = 0; i < count; i++) send(1, `n${i}`);
+  send(2, [0, 255]);
+  send(1, "last");
+  socket.on("error", () => {});
 });
 const home = `http://127.0.0.1:${await listen(site)}`;
 
@@ -198,6 +222,40 @@ const tests = {
     assert.deepEqual(JSON.parse(entry.body), { answer: 42 });
     assert.deepEqual(await ok("GET", `/tabs/${id}/network`), []);
     await ok("DELETE", `/tabs/${id}`);
+  },
+
+  async "live messages can be captured"() {
+    const show = async () => JSON.parse(await zaty("network", "show"));
+    const summary = (entries) => entries.filter((entry) => entry.direction)
+      .map(({ url, type, direction, event, body, base64 }) =>
+        [url && new URL(url).pathname, type, direction, event ?? null, body, base64 ?? false].join(" ")).sort();
+    const socket = ["/socket websocket received  AP8= true", "/socket websocket received  last false",
+      "/socket websocket sent  from page false"];
+
+    await zaty("goto", `${home}/live`);
+    await zaty("network", "start");
+    await zaty("reload");
+    await zaty("wait", "--url", "/live");
+    await sleep(500);
+    assert.deepEqual(summary(await show()), ["/events eventsource received price 101 false", ...socket]);
+    assert.deepEqual(await show(), []);
+
+    await zaty("network", "start", "/socket");
+    await zaty("reload");
+    await sleep(500);
+    assert.deepEqual(summary(await show()), socket);
+
+    // More than fits: the newest are kept, and responses aren't pushed out.
+    await zaty("network", "start");
+    await zaty("eval", "fetch('/data.json').then(() => { new WebSocket(`ws://${location.host}/socket?1500`) })", "--main");
+    await sleep(1000);
+    const [first, ...rest] = await show();
+    assert.deepEqual(first, { dropped: 502 });
+    assert.equal(rest.filter(({ direction }) => direction).length, 1000);
+    assert.equal(rest.at(-1).body, "last");
+    assert.ok(rest.some(({ url }) => url.endsWith("/data.json")));
+    await zaty("network", "stop");
+    await zaty("close-tab");
   },
 
   async "plugins can be edited without a reload"() {

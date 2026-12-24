@@ -1,6 +1,7 @@
 /**
  * A plugin is a script that zatypota copies from ~/.config/zatypota/plugins into
- * the extension's plugins/ directory whenever it changes. A comment at the top names its actions and the page each one runs on:
+ * the extension's plugins/ directory whenever it changes. A comment at the
+ * top names its actions and the page each one runs on:
  *
  *     // @action send https://example.com/compose
  *

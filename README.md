@@ -154,6 +154,12 @@ like `{"error": "…"}`. Add `?timeout=MS` to any request (default 30000).
 | `POST /tabs/ID/detach` | lets go of the tab |
 | `POST /plugins/NAME/ACTION` | the action's arguments; `?keep` leaves its tab open |
 
+`network` also records WebSocket messages and server-sent events, with a `direction`.
+Start it before the page connects, for example by reloading afterwards: `match`
+can't apply to connections that were already open. It keeps the last 200 responses
+and 1000 messages, and begins with `{"dropped": N}` if there were more. Connections
+made by workers aren't covered.
+
 Only the top frame is covered: snapshots and clicks don't reach into iframes.
 
 ## What pages can see

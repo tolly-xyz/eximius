@@ -1,0 +1,5 @@
+nodriver==0.50.99
+undetected-chromedriver==3.5.5
+selenium==4.55.0
+seleniumbase==4.60.5
+setuptools==84.2.1

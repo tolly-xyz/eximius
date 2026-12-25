@@ -1,257 +1,99 @@
 # zatypota
 
-Drive a real Chromium browser from the command line, from an AI agent, or over
-HTTP, while leaving as few traces as possible for sites to see.
+zatypota is a tool for controlling a Chromium browser from the command line, from an
+AI agent or over HTTP. It is built to be hard for websites to detect. The program is
+called `zaty`.
 
-*Zatypota* is a wasp whose larva rides on the social spider *Anelosimus eximius*
-and takes control of it. Here, `Zatypota/` is the `zaty` program and `Anelosimus/`
-is the browser extension that it carries.
+It can be used to automate sites that have no API, or whose API is too limited.
 
-```
-zaty click e5 ──HTTP──> zaty (server) ──native messaging──> extension ──> page
-```
+## What it does
 
-Linux and macOS, though only Linux has been tested.
+- Opens pages, reads them, clicks, types, uploads files and takes screenshots.
+- Sends real mouse and keyboard input, not events made by scripts.
+- Runs with a window or headless.
+- Keeps separate profiles, each with its own cookies and sign-ins. Several can run at
+  the same time.
+- Lets you pipe in passwords, so that an AI agent doesn't need to see them.
+- Records network traffic, including WebSocket messages. This is off unless you ask
+  for it, because it makes the browser easier to detect.
+- Runs plugins: JavaScript files that turn a series of steps on a site into one
+  command.
 
-## Quick start
+No tool is undetectable. See [what sites can still detect](docs/reference.md#what-pages-can-see).
 
-You need Chromium, and to build, Zig 0.17 and Bun.
+## Install
 
-```sh
-bun install && bun run build      # makes one file: zig-out/bin/zaty
+It runs on Linux. It should also run on macOS, but that hasn't been tested.
 
-zaty open                         # start a browser in the background
-zaty goto example.com
-zaty snapshot                     # outline of the page, with refs like [e12]
-zaty click e12
-zaty close
-```
-
-On Linux with Nix, this builds it and brings its own Chromium:
+With Nix, on Linux. This includes Chromium:
 
 ```sh
 nix profile add git+ssh://git@github.com/tolly-xyz/eximius
 ```
 
-`zaty --help` lists every command. If `zaty` can't find Chromium, pass
-`--browser PATH` or set it in a profile. Other Chromium-based browsers may work if
-they accept `--load-extension`; Google Chrome doesn't.
+From source. You need Chromium, Zig 0.17 and Bun:
 
-## AI agents
+```sh
+git clone git@github.com:tolly-xyz/eximius.git
+cd eximius
+bun install && bun run build
+```
 
-`zaty skill` prints instructions in the [Agent Skills](https://agentskills.io)
-format, which many coding agents can load. For Claude Code:
+This builds a single program, `zig-out/bin/zaty`. Copy it to a folder on your `PATH`.
+
+Google Chrome doesn't work, because it no longer lets a program load an extension
+when it starts. If `zaty` can't find Chromium, pass `--browser PATH`.
+
+## Usage
+
+```sh
+zaty open                  # start a browser in the background
+zaty goto example.com
+zaty snapshot              # outline of the page, with refs such as [e12]
+zaty click e12
+zaty close
+```
+
+`zaty --help` lists all commands.
+
+To teach an AI agent to use it, save the output of `zaty skill` as a skill:
 
 ```sh
 mkdir -p ~/.claude/skills/zaty && zaty skill > ~/.claude/skills/zaty/SKILL.md
 ```
 
-The Nix package has the same file in `share/skills`. For Hermes Agent, add that
-folder to `~/.hermes/config.yaml`:
+## How it works
 
-```yaml
-skills:
-  external_dirs:
-    - ~/.nix-profile/share/skills
+```
+zaty command, or any HTTP client
+        |  HTTP, on 127.0.0.1 only
+zaty server
+        |  native messaging
+browser extension
+        |  Chrome debugger and extension APIs
+web page
 ```
 
-**Passwords** can be piped in, so that they don't pass through an agent's context:
+1. `zaty open` starts Chromium as an ordinary process and has it load the zaty
+   extension. It doesn't use a remote debugging port or WebDriver.
+2. The extension connects to zaty through native messaging, which is how browser
+   extensions talk to local programs. The browser starts a second copy of `zaty`
+   for this.
+3. That copy serves an HTTP API, protected by a token.
+4. Commands that act on a page are sent to that API as requests. The server passes
+   each one to the extension, which carries it out.
 
-```sh
-pass show example.com | zaty fill e4 --secret --submit
-```
-
-The field reads as `(filled)` in later snapshots. This prevents accidents; it
-doesn't stop an agent that sets out to read the password, for instance with `eval`.
-
-**Or sign in yourself**: `zaty open --headed` shows a normal window. Sign-ins last,
-also for later headless runs of the same profile.
-
-**Pages can lie to agents.** Text on a page may try to give an agent instructions,
-and this browser may be signed in to your accounts. Set `sites` in the profile to
-limit where an agent can go.
-
-## Profiles
-
-Each profile has its own browser data, port and token, so several can run at once.
-Name one with `zaty open work`, then `-p work` or `ZATY_PROFILE=work`. Without a
-name, it's `default`, on port 42069.
-
-Configuration is optional, in `~/.config/zatypota/profiles/NAME.json`:
-
-| Setting | |
-| --- | --- |
-| `browser` | path to the browser |
-| `user_data_dir` | browser data to use, instead of the profile's own |
-| `port` | otherwise it gets a free one the first time, and keeps it |
-| `headless` | `true` for no window; `--headed` and `--headless` override it |
-| `network` | `true` to always open it with `--network`, see [below](#recording-traffic) |
-| `flags` | list of extra browser flags |
-| `sites` | list of the only sites that commands may open, read or act on, such as `["example.com"]`. Includes subdomains. The browser itself can still go elsewhere. |
-
-Everything else is in `~/.local/share/zatypota/profiles/NAME`, including the log,
-which `zaty logs` prints. It has the path of each request, but not the content.
-
-## Plugins
-
-A plugin is a JavaScript file in `~/.config/zatypota/plugins` that turns a site's
-steps into one action:
-
-```js
-// @action title https://example.com/{page}  Prints a page's heading.
-zaty.actions.title = async () => {
-  await zaty.wait({ selector: "h1" });
-  return document.querySelector("h1").innerText;
-};
-```
-
-`zaty run example title page=about` opens the address in a tab of its own, runs the
-function there, prints the result and closes the tab. `zaty run` lists what your
-plugins can do. They can also work in a tab that's already open, or go on and print
-things as they happen: [Writing plugins](Zatypota/plugins.md) has the details, and
-`zaty run --help` prints them.
-
-Plugins run with the extension's access, so only add ones you trust. Site-specific
-code belongs in its own repo, not this one.
-
-## Following along
-
-`zaty network follow` and some plugins' actions go on until you stop them. They're
-ordinary programs, so `&`, `nohup`, `timeout` and `head` work as usual:
-
-```sh
-zaty network follow /socket --type websocket > messages.jsonl &
-zaty run chat listen room=17 | head -n 1    # wait for the next message
-```
-
-Results go to stdout, one JSON value per line, and everything else to stderr. Like all
-commands, they exit with 124 if the time was up, and with 1 after any other error, such
-as the tab or the browser closing.
-
-## HTTP API
-
-The commands are a thin layer over this. Other clients can get the address and
-token from `eval "$(zaty env)"`:
-
-```sh
-curl -H "Authorization: Bearer $ZATY_TOKEN" $ZATY_URL/tabs
-```
-
-or leave both to `zaty call GET /tabs`. Bodies are JSON objects, and errors look
-like `{"error": "…", "status": 404}`. Add `?timeout=MS` to any request (default 30000).
-
-`ID` is a tab's number, or `current`. A `target` is a ref or a CSS selector.
-
-| Request | Body or query |
-| --- | --- |
-| `GET /tabs` | |
-| `POST /tabs` | `url`; opens its own window and becomes the current tab |
-| `GET`, `DELETE /tabs/ID` | |
-| `POST /tabs/ID/use` | makes it the current tab |
-| `POST /tabs/ID/navigate` | `url`, or `to`: `back`, `forward`, `reload` |
-| `GET /tabs/ID/snapshot` | `?target=`, `?find=` |
-| `GET /tabs/ID/text` | `?target=` |
-| `GET /tabs/ID/screenshot` | `?format=png` or `jpeg` |
-| `POST /tabs/ID/click` | `target` or `x`, `y`; `button`: `left`, `right`; `count`: 1, 2 |
-| `POST /tabs/ID/hover` | `target` or `x`, `y` |
-| `POST /tabs/ID/type` | `text`; `target`, `clear`, `submit`, `secret` |
-| `POST /tabs/ID/press` | `key`, such as `Control+Enter` |
-| `POST /tabs/ID/select` | `target`, `option` |
-| `POST /tabs/ID/upload` | `target`, `files`: absolute paths |
-| `POST /tabs/ID/scroll` | `dx`, `dy`; `target` |
-| `POST /tabs/ID/wait` | `text`, `selector`, `url`; `gone` to invert |
-| `GET /tabs/ID/dialog` | |
-| `POST /tabs/ID/dialog` | `accept`: `true` or `false`; `text` |
-| `POST /tabs/ID/eval` | `expression`; `world`: `isolated` or `main` |
-| `POST /tabs/ID/network` | starts recording; `match`: part of a URL, `types`: a list |
-| `GET /tabs/ID/network` | lists what was recorded; `?after=N` for newer, `?id=N` for one in full |
-| `GET /tabs/ID/network?follow` | everything in full as it comes, recorded separately; `&match=`, `&types=a,b` |
-| `DELETE /tabs/ID/network` | stops recording |
-| `POST /tabs/ID/detach` | lets go of the tab |
-| `GET /plugins` | what the plugins can do |
-| `POST /plugins/NAME/ACTION` | the action's arguments; `?tab=ID` for a certain tab, `?log` for what it logs |
-
-`?follow`, `?log` and actions that yield are answered in `application/x-ndjson`, for as
-long as you stay connected and without a time limit unless you set one. Each line is a
-`{"value": …}` or `{"log": "…"}`, or empty as a sign of life. If something goes wrong on
-the way, the last one is an error like the above.
-
-### Recording traffic
-
-`network` only works in a browser that was opened for it, because that has
-[a cost](#what-pages-can-see). `zaty open --network` does that. `zaty network start` and
-`follow`, and plugins with a `@network` line, do it too if the browser isn't open yet.
-If it is, they ask before they restart it, or fail if there's nobody to ask. Its tabs
-open again, with their history and sign-ins. `zaty open --restart` goes back to a browser
-that doesn't record, in the same way. Over HTTP, `network` answers with a 409 until then.
-
-Even then, nothing is recorded until it's started, and then only the types asked for:
-`fetch` (including XHR), `websocket` and `eventsource` by default. The others are
-`document`, `stylesheet`, `image`, `media`, `font`, `script`, `other` and `all`.
-It covers responses whose request comes after that, and all further messages, also of
-connections that were already open. The last 200 responses and 1000 messages are kept,
-and reading them doesn't remove them. If something can't be recorded, its entry says so
-in `missing`.
-
-Traffic comes from Chromium's own log of it, which only starts with the browser. Zaty throws
-away what nobody asked for, and never saves any of it. What a page finds in its memory
-or in its service worker's storage doesn't cross the network, so it isn't recorded. What
-a site's shared and service workers do is recorded for all of its tabs.
-
-If Chromium ever changes that log, or restarts part of itself, recording stops with an
-error, and the rest goes on working. The log needs `mkfifo`, which Linux and macOS
-have. It also needs the flag `--test-type`, or Chromium would show a warning that moves
-pages down. That flag hides its warnings about your own `--` flags too.
-
-```sh
-zaty network start /api --type fetch,websocket
-zaty reload
-zaty network show              # one line each, with a number
-zaty network show 12           # the whole body of number 12
-zaty network show --after 12   # only what's newer
-zaty network follow /api       # each in full as it comes, until you stop it
-```
-
-Snapshots and clicks only cover the top frame: they don't reach into iframes.
-
-## What pages can see
-
-`test/e2e.mjs` checks, headed and headless, that a page sees none of these:
-
-- `navigator.webdriver`, new globals or DOM changes
-- synthetic events: input is trusted, with real key events
-- a hidden or unfocused page, or clicks at impossible screen coordinates
-- the debugger: its `Debugger` and `Runtime` domains stay off, and so does its banner
-- `HeadlessChrome` in the user agent, or a headless screen size
-- the server's port: requests from pages get a dropped connection, like a closed port
-
-The extension exposes nothing to pages, and has a different ID in every profile.
-
-What can still give you away:
-
-- **Behavior.** Clicks land dead center and typing is instant. Servers also see
-  how often you act, and when.
-- **The browser.** Chromium names itself in its brand list, and is rarer than Chrome.
-  `--user-agent` doesn't change that list, so the two would disagree.
-- **Headless graphics**, which may differ from those of a normal window.
-- **Opening it with `--network`.** The extension then watches responses like an ad blocker
-  does, and requests take a detour. In about 1 of 50 cases, that changes the order of two
-  events that a page can compare. It makes no difference whether you're recording.
-- **`eval --main`** runs among the page's own scripts.
-- **Characters a US keyboard lacks** arrive without key events, as if from an IME.
+The program is written in Zig (`Zatypota/`) and the extension in TypeScript
+(`Anelosimus/`). The extension is built into the program, so there is nothing to
+install in the browser.
 
 ## Security
 
-Anyone with a profile's token controls every site it's signed in to. The token is
-readable only by you. The server listens only on 127.0.0.1, and drops requests that
-come from web pages.
+Anyone who has a profile's token can control every site that the profile is signed
+in to. Only your user account can read the token.
 
-## Development
+## More
 
-```sh
-bun run check                    # types and unit tests
-bun run test:e2e                 # drives a real browser; HEADLESS=1 needs no display
-```
-
-`nix develop` has everything these need. `zig build` embeds the extension from
-`.output/`, so run `bun run build:extension` after changing it.
+- [Reference](docs/reference.md): profiles, plugins, the HTTP API, recording traffic,
+  what sites can detect, and development.
+- [Writing plugins](Zatypota/plugins.md)

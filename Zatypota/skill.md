@@ -26,6 +26,8 @@ zaty snapshot
   have happened. Check before you repeat anything that sends, buys or deletes.
 - When the data you want arrives over the network, `zaty network start`, `zaty reload`
   and `zaty network show` can beat reading the page. Print single entries by number.
+  If zaty says that the browser has to restart for that, ask the user first, unless
+  you opened it yourself: they may be using it.
 - `zaty --help` lists the rest.
 
 ## Signing in

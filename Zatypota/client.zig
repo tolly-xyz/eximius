@@ -8,6 +8,8 @@ const Profile = @import("profile.zig").Profile;
 pub const Status = struct {
     version: []const u8,
     browser_pid: std.posix.pid_t,
+    /// whether it can record traffic
+    network: bool = false,
 };
 
 pub const Reply = struct {

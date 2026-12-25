@@ -33,7 +33,7 @@ const unclaimed_ms = 5_000;
 const part_len = 150 * 1024;
 const push_ms = 50;
 
-pub const broken = "zaty can't read the browser's own log of its traffic, which it needs for this. `zaty close` the browser and `zaty open` it again";
+pub const broken = "zaty can't read the browser's own log of its traffic, which it needs for this. `zaty open --network --restart` starts the browser again";
 
 const too_big_message = "a message was too big";
 const no_sense = "its data makes no sense to zaty";

@@ -85,6 +85,7 @@ Configuration is optional, in `~/.config/zatypota/profiles/NAME.json`:
 | `user_data_dir` | browser data to use, instead of the profile's own |
 | `port` | otherwise it gets a free one the first time, and keeps it |
 | `headless` | `true` for no window; `--headed` and `--headless` override it |
+| `network` | `true` to always open it with `--network`, see [below](#recording-traffic) |
 | `flags` | list of extra browser flags |
 | `sites` | list of the only sites that commands may open, read or act on, such as `["example.com"]`. Includes subdomains. The browser itself can still go elsewhere. |
 
@@ -175,7 +176,16 @@ long as you stay connected and without a time limit unless you set one. Each lin
 `{"value": …}` or `{"log": "…"}`, or empty as a sign of life. If something goes wrong on
 the way, the last one is an error like the above.
 
-`network` records nothing until it's started, and then only the types asked for:
+### Recording traffic
+
+`network` only works in a browser that was opened for it, because that has
+[a cost](#what-pages-can-see). `zaty open --network` does that. `zaty network start` and
+`follow`, and plugins with a `@network` line, do it too if the browser isn't open yet.
+If it is, they ask before they restart it, or fail if there's nobody to ask. Its tabs
+open again, with their history and sign-ins. `zaty open --restart` goes back to a browser
+that doesn't record, in the same way. Over HTTP, `network` answers with a 409 until then.
+
+Even then, nothing is recorded until it's started, and then only the types asked for:
 `fetch` (including XHR), `websocket` and `eventsource` by default. The others are
 `document`, `stylesheet`, `image`, `media`, `font`, `script`, `other` and `all`.
 It covers responses whose request comes after that, and all further messages, also of
@@ -183,7 +193,7 @@ connections that were already open. The last 200 responses and 1000 messages are
 and reading them doesn't remove them. If something can't be recorded, its entry says so
 in `missing`.
 
-Traffic comes from Chromium's own log of it, which `zaty open` turns on. Zaty throws
+Traffic comes from Chromium's own log of it, which only starts with the browser. Zaty throws
 away what nobody asked for, and never saves any of it. What a page finds in its memory
 or in its service worker's storage doesn't cross the network, so it isn't recorded. What
 a site's shared and service workers do is recorded for all of its tabs.
@@ -224,9 +234,9 @@ What can still give you away:
 - **The browser.** Chromium names itself in its brand list, and is rarer than Chrome.
   `--user-agent` doesn't change that list, so the two would disagree.
 - **Headless graphics**, which may differ from those of a normal window.
-- **Small delays.** The extension watches responses like an ad blocker does, and like
-  with those, requests take a bit longer. It always does that, so a page can't tell when
-  you start recording.
+- **Opening it with `--network`.** The extension then watches responses like an ad blocker
+  does, and requests take a detour. In about 1 of 50 cases, that changes the order of two
+  events that a page can compare. It makes no difference whether you're recording.
 - **`eval --main`** runs among the page's own scripts.
 - **Characters a US keyboard lacks** arrive without key events, as if from an IME.
 

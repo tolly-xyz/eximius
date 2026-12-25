@@ -18,7 +18,7 @@ const host_name = "xyz.tolly.zatypota";
 pub const profile_env = "ZATY_PROFILE_DIR";
 const start_timeout_ms = 30_000;
 
-pub fn open(init: std.process.Init, profile: Profile, conf: profiles.Config) !void {
+pub fn open(init: std.process.Init, profile: Profile, conf: profiles.Config, tabs: enum { fresh, restored }) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     try profile.create(io, arena);
@@ -33,7 +33,7 @@ pub fn open(init: std.process.Init, profile: Profile, conf: profiles.Config) !vo
     const browser = conf.browser orelse findBrowser(init) orelse
         fatal("couldn't find Chromium; pass --browser or set it in {s}", .{try profile.configPath(arena)});
     const extension = try profile.path(arena, "extension");
-    try unpack(io, arena, profile, extension, conf.sites);
+    try unpack(io, arena, profile, extension, conf);
     try register(io, arena, profile, user_data_dir);
 
     var argv: std.ArrayList([]const u8) = .empty;
@@ -53,7 +53,9 @@ pub fn open(init: std.process.Init, profile: Profile, conf: profiles.Config) !vo
         "--screen-info={1920x1080}",
         "--window-size=1280,960",
     });
-    const pipe = try makePipe(io, arena, profile);
+    if (tabs == .restored) try argv.append(arena, "--restore-last-session");
+    if (!conf.network) removePipe(io, arena, profile);
+    const pipe = if (conf.network) try makePipe(io, arena, profile) else null;
     defer if (pipe) |file| file.close(io);
     if (pipe != null) try argv.appendSlice(arena, &.{
         try std.fmt.allocPrint(arena, "--log-net-log={s}", .{try profile.path(arena, traffic.pipe_path)}),
@@ -71,6 +73,8 @@ pub fn open(init: std.process.Init, profile: Profile, conf: profiles.Config) !vo
         .browser = browser,
         .user_data_dir = user_data_dir,
         .plugins = try profile.dirs.plugins(arena),
+        .network = conf.network,
+        .flags = conf.flags,
     });
 
     try profile.setFailure(io, arena, null);
@@ -107,15 +111,14 @@ pub fn open(init: std.process.Init, profile: Profile, conf: profiles.Config) !vo
 /// Makes the pipe that the browser writes its traffic log into. Until we close it,
 /// it has a reader: the browser wouldn't start without one, and neither would the
 /// host, which is the one that reads it.
-fn makePipe(io: Io, arena: Allocator, profile: Profile) !?Io.File {
+pub fn makePipe(io: Io, arena: Allocator, profile: Profile) !Io.File {
     removePipe(io, arena, profile);
     try cwd().createDirPath(io, try profile.path(arena, traffic.pipe_dir));
     const path = try profile.path(arena, traffic.pipe_path);
     const result = std.process.run(arena, io, .{ .argv = &.{ "mkfifo", "-m", "600", path } }) catch null;
     if (result) |ran| if (ran.term == .exited and ran.term.exited == 0)
         return try cwd().openFile(io, path, .{ .mode = .read_write });
-    std.log.warn("couldn't create a pipe in {s}, so network traffic can't be recorded", .{profile.dir});
-    return null;
+    fatal("couldn't create a pipe in {s}, which recording traffic needs; is there a `mkfifo`?", .{profile.dir});
 }
 
 /// If the browser found no reader, it would wait for one forever.
@@ -208,7 +211,7 @@ fn majorVersion(text: []const u8) ?[]const u8 {
 }
 
 /// Writes out the extension, under an ID that only this profile has.
-fn unpack(io: Io, arena: Allocator, profile: Profile, dir_path: []const u8, sites: []const []const u8) !void {
+fn unpack(io: Io, arena: Allocator, profile: Profile, dir_path: []const u8, conf: profiles.Config) !void {
     try cwd().deleteTree(io, dir_path);
     var dir = try cwd().createDirPathOpen(io, dir_path, .{});
     defer dir.close(io);
@@ -217,7 +220,7 @@ fn unpack(io: Io, arena: Allocator, profile: Profile, dir_path: []const u8, site
 
     // Chromium caches the background script under its name, and would keep running
     // an older version. It needs a name that was never used, and a new version.
-    const build = try buildNumber(io, arena, profile, extension_tar);
+    const build = try buildNumber(io, arena, profile, extension_tar, conf.network);
     const script = try std.fmt.allocPrint(arena, "background-{d}.js", .{build});
     try dir.rename("background.js", dir, script, io);
 
@@ -225,9 +228,11 @@ fn unpack(io: Io, arena: Allocator, profile: Profile, dir_path: []const u8, site
     var manifest = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
     try manifest.object.put(arena, "key", .{ .string = try extensionKey(io, arena, profile) });
     try manifest.object.put(arena, "version", .{ .string = try std.fmt.allocPrint(arena, "1.{d}", .{build}) });
+    // With this, requests take a detour, which pages have a slight chance to notice.
+    if (conf.network) try manifest.object.getPtr("permissions").?.array.append(.{ .string = "webRequest" });
     try manifest.object.getPtr("background").?.object.put(arena, "service_worker", .{ .string = script });
     try dir.writeFile(io, .{ .sub_path = "manifest.json", .data = try std.json.Stringify.valueAlloc(arena, manifest, .{}) });
-    try dir.writeFile(io, .{ .sub_path = "settings.json", .data = try std.json.Stringify.valueAlloc(arena, .{ .sites = sites }, .{}) });
+    try dir.writeFile(io, .{ .sub_path = "settings.json", .data = try std.json.Stringify.valueAlloc(arena, .{ .sites = conf.sites }, .{}) });
 }
 
 /// Chromium derives the extension's ID from this. It's meant to be a public key,
@@ -257,11 +262,15 @@ fn deriveKey(arena: Allocator, secret: []const u8) ![]const u8 {
 }
 
 /// Counts the changes to the extension that this profile has seen. Going back to
-/// an older one counts too.
-fn buildNumber(io: Io, arena: Allocator, profile: Profile, content: []const u8) !u16 {
+/// an older one counts too, and so does a change to whether it can watch requests:
+/// Chromium remembers that, unless there's a new version.
+fn buildNumber(io: Io, arena: Allocator, profile: Profile, content: []const u8, network: bool) !u16 {
     const Build = struct { number: u16, sha256: []const u8 };
     var hash: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(content, &hash, .{});
+    var hasher: std.crypto.hash.sha2.Sha256 = .init(.{});
+    hasher.update(content);
+    if (network) hasher.update("network");
+    hasher.final(&hash);
     const hex = std.fmt.bytesToHex(hash, .lower);
 
     const path = try profile.path(arena, "extension-build.json");

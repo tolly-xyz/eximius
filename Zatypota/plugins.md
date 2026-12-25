@@ -45,7 +45,9 @@ the `@action` above them.
   that can be left out. Any others are refused. From the command line, they're
   always text; `NAME=-` reads one from stdin, such as a password.
 - `// @network [URL_PART] [--type LIST]` records what the page sends and receives, for
-  `zaty.network()`. It works like `zaty network follow`.
+  `zaty.network()`. It works like `zaty network follow`, and like that, needs a browser
+  that was opened with `zaty open --network`. That makes it slightly easier to notice, so
+  leave it out if reading the page will do.
 
 ## Where an action runs
 

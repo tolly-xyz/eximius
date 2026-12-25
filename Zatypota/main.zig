@@ -33,12 +33,13 @@ fn host(init: std.process.Init) !void {
         .dirs = undefined, // the browser may have a different HOME, so use saved paths
         .dir = dir,
     };
-    // Before anything that can fail, as the browser may be waiting for it.
+    // Before anything that can fail, as the browser may be waiting for it. It's only
+    // there if we're meant to record.
     var log: traffic.Traffic = try .init(io, init.gpa, &bridge);
     if (traffic.Traffic.open(io, arena, profile)) |file| {
         _ = try io.concurrent(traffic.Traffic.run, .{ &log, profile, file });
     } else |err| {
-        std.log.warn("couldn't open the browser's traffic log: {t}", .{err});
+        if (err != error.FileNotFound) std.log.warn("couldn't open the browser's traffic log: {t}", .{err});
         log.problem = traffic.broken;
     }
     bridge.traffic = &log;
@@ -52,7 +53,7 @@ fn host(init: std.process.Init) !void {
     const address: Io.net.IpAddress = .{ .ip4 = .loopback(launch.port) };
     var listener = address.listen(io, .{ .reuse_address = true }) catch |err|
         return fail(&bridge, profile, "couldn't listen on 127.0.0.1:{d}: {t}", .{ launch.port, err });
-    try bridge.send(.{ .listening = launch.port, .push = &log.push_path });
+    try bridge.send(.{ .listening = launch.port, .push = if (launch.network) @as([]const u8, &log.push_path) else null });
     std.log.info("listening on 127.0.0.1:{d}", .{launch.port});
 
     var server: Server = .{
@@ -60,6 +61,7 @@ fn host(init: std.process.Init) !void {
         .gpa = init.gpa,
         .bridge = &bridge,
         .traffic = &log,
+        .network = launch.network,
         .token = token,
         .plugins = launch.plugins,
         .extension_plugins = try profile.path(arena, "extension/plugins"),

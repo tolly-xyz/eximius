@@ -28,6 +28,8 @@ pub const Server = struct {
     gpa: Allocator,
     bridge: *Bridge,
     traffic: *Traffic,
+    /// whether the browser was opened to record it
+    network: bool,
     token: profile.Token,
     /// where the user keeps plugins, and where the extension reads them
     plugins: []const u8,
@@ -92,6 +94,7 @@ pub const Server = struct {
                 .name = "zatypota",
                 .version = version,
                 .browser_pid = std.posix.getppid(),
+                .network = s.network,
             }, .{});
             return request.respond(text, .{ .extra_headers = &.{json_type} });
         }

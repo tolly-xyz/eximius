@@ -75,19 +75,27 @@ type News = {
 type Synced = { synced: number; line: number; problem?: string };
 
 const BROKEN =
-  "the browser's own log of its traffic isn't arriving, which zaty needs for this. `zaty close` the browser and `zaty open` it again";
+  "the browser's own log of its traffic isn't arriving, which zaty needs for this. `zaty open --network --restart` starts the browser again";
+const NOT_OPENED =
+  "this browser wasn't opened to record traffic; `zaty open --network` does that";
 const SYNC_TIMEOUT = 5000;
 const CHECK_INTERVAL = 10_000;
 
 type Host = { send(message: object): void; pushUrl: string; pushing?: boolean };
 let host: Host | undefined;
+let allowed = false;
 let lastId = 0;
 const claims = new Map<number, Claim>();
 const syncs = new Map<number, (answer: Synced) => void>();
 /** by tab, with the number of the log line after which each began */
 const captures = new Map<number, Map<Capture, number>>();
 
-export function connected(port: chrome.runtime.Port, number: number, path: string) {
+/** Without a path, this browser wasn't opened to record traffic. */
+export function connected(port: chrome.runtime.Port, number: number, path: string | undefined) {
+  allowed = path !== undefined;
+  if (!allowed) return;
+  const event = chrome.webRequest.onResponseStarted;
+  if (!event.hasListener(onResponse)) event.addListener(onResponse, { urls: ["<all_urls>"] }, ["responseHeaders"]);
   host = {
     send: (message) => port.postMessage({ traffic: message }),
     pushUrl: `http://127.0.0.1:${number}${path}`,
@@ -141,6 +149,7 @@ function tellMode() {
 
 /** Records from when this is done. */
 export async function start(tabId: number, capture: Capture) {
+  if (!allowed) throw new HttpError(409, NOT_OPENED);
   await attach(tabId); // as pages that aren't in front may be asleep
   const some = captures.get(tabId) ?? new Map<Capture, number>();
   captures.set(tabId, some.set(capture, Infinity));
@@ -214,53 +223,49 @@ function report(taker: Capture, { request: { type, url }, lost }: Claim) {
   taker.add({ type, url, missing: `messages of this connection can't be recorded: ${lost}` });
 }
 
-chrome.webRequest.onResponseStarted.addListener(
-  (details) => {
-    const { tabId, initiator, method, statusCode: status, url, fromCache } = details;
-    if (!host || url === host.pushUrl) return;
-    if (details.type === "main_frame")
-      // They were the previous page's.
-      for (const [id, claim] of claims) if (claim.lost && claim.request.tabId === tabId) claims.delete(id);
+function onResponse(details: chrome.webRequest.WebResponseCacheDetails) {
+  const { tabId, initiator, method, statusCode: status, url, fromCache } = details;
+  if (!host || url === host.pushUrl) return;
+  if (details.type === "main_frame")
+    // They were the previous page's.
+    for (const [id, claim] of claims) if (claim.lost && claim.request.tabId === tabId) claims.delete(id);
 
-    const headers = details.responseHeaders ?? [];
-    const content = headers.find(({ name }) => name.toLowerCase() === "content-type")?.value ?? "";
-    const mime = content.split(";")[0].trim().toLowerCase();
-    const charset = /;\s*charset\s*=\s*"?([^\s;"]+)/i.exec(content)?.[1];
-    const type = mime === "text/event-stream" ? "eventsource" : (KINDS[details.type] ?? "other");
-    const request: Request = { type, url, method, status, mime, charset, tabId, initiator };
-    const lasting = type === "eventsource" || type === "websocket";
-    if (!lasting && !captures.size) return;
+  const headers = details.responseHeaders ?? [];
+  const content = headers.find(({ name }) => name.toLowerCase() === "content-type")?.value ?? "";
+  const mime = content.split(";")[0].trim().toLowerCase();
+  const charset = /;\s*charset\s*=\s*"?([^\s;"]+)/i.exec(content)?.[1];
+  const type = mime === "text/event-stream" ? "eventsource" : (KINDS[details.type] ?? "other");
+  const request: Request = { type, url, method, status, mime, charset, tabId, initiator };
+  const lasting = type === "eventsource" || type === "websocket";
+  if (!lasting && !captures.size) return;
 
-    const id = ++lastId;
-    const ask = (takers: Capture[]) => {
-      claims.set(id, { request, takers, lasting, parts: [] });
-      host?.send({
-        claim: {
-          id,
-          url,
-          method,
-          status,
-          // Those without a value aren't valid text, and the log writes them differently.
-          headers: headers.flatMap(({ name, value }) => (/^[\x20-\x7e]*$/.test(value ?? "\0") ? [[name, value]] : [])),
-          cached: fromCache,
-          wanted: takers.length > 0,
-          // An identical one from before may be there too, if nobody wanted that.
-          after: lasting ? 0 : Math.min(...takers.map(sinceIn).map((line) => (line < Infinity ? line : 0))),
-        },
-      });
-    };
-    if (tabId >= 0) {
-      const takers = takersIn(tabId, request);
-      if (lasting || takers.length) ask(takers);
-    } else if (lasting) {
-      // Even if nobody wants it now, someone may later.
-      ask([]);
-      assign(id, claims.get(id)!);
-    } else takersOf(request).then((takers) => takers.length && ask(takers));
-  },
-  { urls: ["<all_urls>"] },
-  ["responseHeaders"],
-);
+  const id = ++lastId;
+  const ask = (takers: Capture[]) => {
+    claims.set(id, { request, takers, lasting, parts: [] });
+    host?.send({
+      claim: {
+        id,
+        url,
+        method,
+        status,
+        // Those without a value aren't valid text, and the log writes them differently.
+        headers: headers.flatMap(({ name, value }) => (/^[\x20-\x7e]*$/.test(value ?? "\0") ? [[name, value]] : [])),
+        cached: fromCache,
+        wanted: takers.length > 0,
+        // An identical one from before may be there too, if nobody wanted that.
+        after: lasting ? 0 : Math.min(...takers.map(sinceIn).map((line) => (line < Infinity ? line : 0))),
+      },
+    });
+  };
+  if (tabId >= 0) {
+    const takers = takersIn(tabId, request);
+    if (lasting || takers.length) ask(takers);
+  } else if (lasting) {
+    // Even if nobody wants it now, someone may later.
+    ask([]);
+    assign(id, claims.get(id)!);
+  } else takersOf(request).then((takers) => takers.length && ask(takers));
+}
 
 /** What zaty says about traffic. */
 export function receive(message: News | Synced) {

@@ -278,133 +278,6 @@ const tests = {
     await ok("DELETE", tab);
   },
 
-  async "network responses can be captured"() {
-    const { id } = await ok("POST", "/tabs", { url: `${home}/net` });
-    await ok("POST", `/tabs/${id}/network`, { match: "data.json" });
-    const [, target] = (await ok("GET", `/tabs/${id}/snapshot`)).match(/button "Fetch" \[(e\d+)\]/);
-    await ok("POST", `/tabs/${id}/click`, { target });
-    await sleep(500);
-    const { entries: [entry, ...rest], missing } = await ok("GET", `/tabs/${id}/network`);
-    assert.deepEqual([rest, missing], [[], 0]);
-    assert.deepEqual(entry, { id: 1, type: "fetch", method: "GET", status: 200, mime: "application/json",
-      url: `${home}/data.json`, size: 13, preview: '{"answer":42}' });
-    assert.equal((await ok("GET", `/tabs/${id}/network?id=1`)).body, '{"answer":42}');
-    assert.deepEqual((await ok("GET", `/tabs/${id}/network?after=1`)).entries, []);
-    assert.equal((await api("GET", `/tabs/${id}/network?id=2`)).status, 404);
-    assert.equal((await api("POST", `/tabs/${id}/network`, { types: ["nope"] })).status, 400);
-    await ok("DELETE", `/tabs/${id}`);
-  },
-
-  async "only the network traffic asked for is recorded"() {
-    // Numbers depend on what arrives first, so leave them out.
-    const show = async (...args) => (await zaty("network", "show", ...args)).split("\n");
-    const lines = async (...args) => (await show(...args)).map((line) => line.replace(/^\d+ {2}/, "")).sort();
-    const at = home.replace("http:", "ws:");
-    const socket = [`websocket  received  ${at}/socket  2 B  (binary)`, `websocket  received  ${at}/socket  4 B  last`,
-      `websocket  sent  ${at}/socket  9 B  from page`];
-    const event = `eventsource  received  ${home}/events  3 B  price: 101`;
-    const record = async (...args) => {
-      await zaty("network", "start", ...args);
-      await zaty("reload");
-      await sleep(400);
-    };
-
-    await zaty("goto", `${home}/live`);
-    await assert.rejects(zaty("network", "show"), /nothing is being recorded/);
-    await record();
-    assert.deepEqual(await lines(), [event, ...socket]); // not the page itself
-    assert.deepEqual(await lines(), [event, ...socket]); // reading doesn't remove them
-    const binary = (await show()).find((line) => line.endsWith("(binary)")).split(" ")[0];
-    assert.equal(await zaty("network", "show", binary), Buffer.from([0, 255]).toString());
-    assert.deepEqual(await show("--after", "4"), ["nothing yet"]);
-
-    await record("/socket");
-    assert.deepEqual(await lines(), socket);
-    await record("--type", "eventsource,document");
-    const [page, ...others] = await lines();
-    assert.ok(page.startsWith(`document  GET 200  ${home}/live  `));
-    assert.deepEqual(others, [event]);
-    await record("--type", "all");
-    assert.ok((await lines()).some((line) => line.startsWith(`document  GET 200  ${home}/live  `)));
-    await assert.rejects(zaty("network", "start", "--type", "nope"), /unknown type nope; use document/);
-
-    // More than fits: the newest are kept, and responses aren't pushed out.
-    await zaty("network", "start");
-    await zaty("eval", "fetch('/data.json').then((r) => r.text()).then(() => { new WebSocket(`ws://${location.host}/socket?1500`) })", "--main");
-    await sleep(800);
-    const all = await show("--after", "0");
-    assert.equal(all.shift(), "(502 had to make room for newer ones)");
-    assert.equal(all.length, 1001);
-    assert.match(all[0], /^1 {2}fetch {2}GET 200 .*data\.json {2}13 B {2}\{"answer":42\}$/);
-    assert.match(all.at(-1), /last$/);
-    const short = await show();
-    assert.equal(short.length, 52);
-    assert.equal(short[1], "(951 older; --after 0 shows them)");
-    await assert.rejects(zaty("network", "show", "2"), /had to make room/);
-    await zaty("network", "stop");
-    await zaty("close-tab");
-  },
-
-  async "network traffic can be followed"() {
-    await zaty("goto", `${home}/live`);
-    const follow = (...args) => {
-      const child = spawn(zatyPath, ["network", "follow", ...args], { env });
-      const said = { out: "", err: "", stop: () => child.kill() };
-      child.stdout.on("data", (data) => (said.out += data));
-      child.stderr.on("data", (data) => (said.err += data));
-      return said;
-    };
-    const sockets = follow("/socket");
-    const all = follow("--type", "all");
-    // This connection was open before.
-    await until("both to start", async () => {
-      await zaty("eval", "socket.send('early')", "--main");
-      return sockets.out && all.out;
-    });
-    const url = `${home.replace("http:", "ws:")}/socket`;
-    assert.deepEqual(JSON.parse(sockets.out.split("\n")[0]), { type: "websocket", url, direction: "sent", body: "early" });
-    await zaty("network", "start", "data.json");
-    await zaty("reload");
-    await zaty("eval", "fetch('/data.json').then((r) => r.text())", "--main");
-    await until("all of it", () => all.out.includes("data.json") && sockets.out.includes('"last"'));
-    sockets.stop();
-    assert.deepEqual(sockets.out.trim().split("\n").filter((line) => !line.includes("early")).sort().map((line) => JSON.parse(line)), [
-      { type: "websocket", url, direction: "received", body: "AP8=", base64: true },
-      { type: "websocket", url, direction: "received", body: "last" },
-      { type: "websocket", url, direction: "sent", body: "from page" },
-    ]);
-    // One stopped, but the others go on.
-    await zaty("eval", "socket.send('late')", "--main");
-    await until("the last message", () => all.out.includes('"late"'));
-    all.stop();
-    assert.ok(all.out.includes(`{"type":"document","url":"${home}/live"`));
-    assert.match(await zaty("network", "show"), /^1 {2}fetch {2}GET 200 {2}[^ ]*data\.json {2}13 B {2}\{"answer":42\}$/);
-    await zaty("network", "stop");
-
-    await assert.rejects(zaty("network", "follow", "--type", "nope"), /unknown type nope/);
-    const limited = await shell('"$zaty" network follow --timeout 300');
-    assert.deepEqual(limited, { code: 124, out: "", err: "error: timed out" });
-    await zaty("close-tab");
-  },
-
-  async "recording misses nothing, and the page doesn't notice"() {
-    await zaty("goto", home);
-    await zaty("network", "start");
-    await zaty("goto", `${home}/frames`);
-    await until("all frames", async () => (await ok("GET", "/tabs/current")).title === "done");
-    const { entries } = await ok("GET", "/tabs/current/network");
-    const [long, ...others] = entries.filter(({ type }) => type === "fetch");
-    assert.deepEqual([long.size, others], [3_000_000, []]);
-    assert.equal((await ok("GET", `/tabs/current/network?id=${long.id}`)).body, "é".repeat(1_500_000));
-    assert.deepEqual(entries.filter(({ type }) => type === "websocket").map(({ preview }) => preview),
-      ["the same text again and again", "the same text again and again"]);
-    // With the debugger's network events, it would be all of them.
-    const early = await ok("POST", "/tabs/current/eval", { expression: "early", world: "main" });
-    assert.ok(early < 20, `${early} of 40 messages came before their frame had loaded`);
-    await zaty("network", "stop");
-    await zaty("close-tab");
-  },
-
   async "plugins can be edited without a reload"() {
     const source = (version) => `// @action read ${home}/{page}
       zaty.actions.read = async ({ page }) => {
@@ -606,23 +479,6 @@ const tests = {
     await ok("DELETE", `/tabs/${id}`);
   },
 
-  async "an action can read its page's traffic from the start"() {
-    await withPlugin(`// @action listen ${home}/live
-      // @network /socket --type websocket
-      zaty.actions.listen = async () => {
-        const said = [];
-        for await (const { direction, body, base64 } of zaty.network()) {
-          said.push(base64 ? "binary" : body);
-          if (said.length === 3) break;
-        }
-        // It starts over, however much has been read.
-        for await (const { body } of zaty.network())
-          if (body === "last") return said.sort();
-      };`, async () => {
-      assert.deepEqual(await ok("POST", `/plugins/${plugin}/listen`), ["binary", "from page", "last"]);
-    });
-  },
-
   async "an action's own tab closes, but not too soon"() {
     const open = async () => (await ok("GET", "/tabs")).filter(({ url }) => url === `${home}/troubled`).length;
     await withPlugin(`// @action send ${home}/troubled
@@ -770,6 +626,60 @@ const tests = {
     await assert.rejects(zaty("-p", "other", "tabs"), /zaty open other/);
   },
 
+  async "a browser only records if it was opened for that"() {
+    const name = "asked";
+    const browser = JSON.parse(readFileSync(join(data, "main/launch.json"), "utf8")).browser;
+    profile(name, { port: await freePort(), headless, browser });
+    const flags = () => JSON.parse(readFileSync(join(data, `${name}/launch.json`), "utf8")).network;
+    const permissions = () => JSON.parse(readFileSync(join(data, `${name}/extension/manifest.json`), "utf8")).permissions;
+    const tabs = async () => (await zaty("-p", name, "tabs")).split("\n").map((line) => line.replace(/\d+ {2}/, ""));
+    const answer = (text) => shell(`printf '${text}\\n' | script -qec "'$zaty' -p ${name} network start" /dev/null`);
+
+    // With nothing to lose, it just does it.
+    await zaty("open", name);
+    assert.deepEqual([flags(), permissions().includes("webRequest")], [false, false]);
+    await zaty("-p", name, "network", "start");
+    assert.deepEqual([flags(), permissions().includes("webRequest")], [true, true]);
+    await zaty("-p", name, "goto", `${home}/recorded`);
+    await zaty("-p", name, "eval", "fetch('/data.json').then(() => 1)");
+    assert.match(await zaty("-p", name, "network", "show"), /data\.json/);
+    assert.match(await zaty("open", name, "--network"), /already running/);
+
+    // And back, with the same pages.
+    await zaty("-p", name, "eval", "document.cookie = 'session=kept'", "--main");
+    await zaty("-p", name, "goto", `${home}/second`, "--new");
+    await zaty("-p", name, "use", (await zaty("-p", name, "tabs")).match(/(\d+) {2}\/recorded/)[1]);
+    const before = await tabs();
+    await zaty("open", name, "--restart");
+    assert.deepEqual([flags(), permissions().includes("webRequest")], [false, false]);
+    assert.deepEqual(await tabs(), before);
+    assert.match(before.join("\n"), /^\* \/recorded/m);
+    assert.equal(await zaty("-p", name, "eval", "document.cookie"), '"session=kept"');
+
+    // Now it asks, or says what to do if there's nobody to ask.
+    const refusal = /asked is open, .* Its 2 tabs will open again, .* `zaty open asked --network --restart` does it/;
+    await assert.rejects(zaty("-p", name, "network", "follow"), refusal);
+    await assert.rejects(zaty("open", name, "--network"), refusal);
+    await withPlugin(`// @action a\n// @network\nzaty.actions.a = () => 1;`, () =>
+      assert.rejects(zaty("-p", name, "run", plugin, "a"), refusal));
+    assert.match((await zaty("-p", name, "call", "POST", "/tabs/current/network").catch(({ message }) => message)),
+      /wasn't opened to record traffic; `zaty open --network` does/);
+    const no = await answer("");
+    assert.match(no.out, /Restart it now\? \[y\/N\][^]*left it as it is/);
+    assert.deepEqual([no.code, flags(), await tabs()], [1, false, before]);
+    const yes = await answer("y");
+    assert.match(yes.out, /restarted asked/);
+    assert.deepEqual([yes.code, flags(), await tabs()], [0, true, before]);
+
+    // Nothing has to be open for it.
+    await zaty("close", name);
+    await zaty("-p", name, "network", "start");
+    await zaty("-p", name, "goto", `${home}/again`);
+    await zaty("-p", name, "eval", "fetch('/data.json').then(() => 1)");
+    assert.match(await zaty("-p", name, "network", "show"), /data\.json/);
+    await zaty("close", name);
+  },
+
   async "updating and rolling back keeps the extension's ID and data"() {
     // The program has the extension inside it, uncompressed, so a copy with one
     // message changed is a different version. Nix puts a wrapper around it.
@@ -817,12 +727,165 @@ const tests = {
   },
 };
 
+/** These need a browser that was opened to record traffic. */
+const recording = {
+  async "network responses can be captured"() {
+    const { id } = await ok("POST", "/tabs", { url: `${home}/net` });
+    await ok("POST", `/tabs/${id}/network`, { match: "data.json" });
+    const [, target] = (await ok("GET", `/tabs/${id}/snapshot`)).match(/button "Fetch" \[(e\d+)\]/);
+    await ok("POST", `/tabs/${id}/click`, { target });
+    await sleep(500);
+    const { entries: [entry, ...rest], missing } = await ok("GET", `/tabs/${id}/network`);
+    assert.deepEqual([rest, missing], [[], 0]);
+    assert.deepEqual(entry, { id: 1, type: "fetch", method: "GET", status: 200, mime: "application/json",
+      url: `${home}/data.json`, size: 13, preview: '{"answer":42}' });
+    assert.equal((await ok("GET", `/tabs/${id}/network?id=1`)).body, '{"answer":42}');
+    assert.deepEqual((await ok("GET", `/tabs/${id}/network?after=1`)).entries, []);
+    assert.equal((await api("GET", `/tabs/${id}/network?id=2`)).status, 404);
+    assert.equal((await api("POST", `/tabs/${id}/network`, { types: ["nope"] })).status, 400);
+    await ok("DELETE", `/tabs/${id}`);
+  },
+
+  async "only the network traffic asked for is recorded"() {
+    // Numbers depend on what arrives first, so leave them out.
+    const show = async (...args) => (await zaty("network", "show", ...args)).split("\n");
+    const lines = async (...args) => (await show(...args)).map((line) => line.replace(/^\d+ {2}/, "")).sort();
+    const at = home.replace("http:", "ws:");
+    const socket = [`websocket  received  ${at}/socket  2 B  (binary)`, `websocket  received  ${at}/socket  4 B  last`,
+      `websocket  sent  ${at}/socket  9 B  from page`];
+    const event = `eventsource  received  ${home}/events  3 B  price: 101`;
+    const record = async (...args) => {
+      await zaty("network", "start", ...args);
+      await zaty("reload");
+      await sleep(400);
+    };
+
+    await zaty("goto", `${home}/live`);
+    await assert.rejects(zaty("network", "show"), /nothing is being recorded/);
+    await record();
+    assert.deepEqual(await lines(), [event, ...socket]); // not the page itself
+    assert.deepEqual(await lines(), [event, ...socket]); // reading doesn't remove them
+    const binary = (await show()).find((line) => line.endsWith("(binary)")).split(" ")[0];
+    assert.equal(await zaty("network", "show", binary), Buffer.from([0, 255]).toString());
+    assert.deepEqual(await show("--after", "4"), ["nothing yet"]);
+
+    await record("/socket");
+    assert.deepEqual(await lines(), socket);
+    await record("--type", "eventsource,document");
+    const [page, ...others] = await lines();
+    assert.ok(page.startsWith(`document  GET 200  ${home}/live  `));
+    assert.deepEqual(others, [event]);
+    await record("--type", "all");
+    assert.ok((await lines()).some((line) => line.startsWith(`document  GET 200  ${home}/live  `)));
+    await assert.rejects(zaty("network", "start", "--type", "nope"), /unknown type nope; use document/);
+
+    // More than fits: the newest are kept, and responses aren't pushed out.
+    await zaty("network", "start");
+    await zaty("eval", "fetch('/data.json').then((r) => r.text()).then(() => { new WebSocket(`ws://${location.host}/socket?1500`) })", "--main");
+    await sleep(800);
+    const all = await show("--after", "0");
+    assert.equal(all.shift(), "(502 had to make room for newer ones)");
+    assert.equal(all.length, 1001);
+    assert.match(all[0], /^1 {2}fetch {2}GET 200 .*data\.json {2}13 B {2}\{"answer":42\}$/);
+    assert.match(all.at(-1), /last$/);
+    const short = await show();
+    assert.equal(short.length, 52);
+    assert.equal(short[1], "(951 older; --after 0 shows them)");
+    await assert.rejects(zaty("network", "show", "2"), /had to make room/);
+    await zaty("network", "stop");
+    await zaty("close-tab");
+  },
+
+  async "network traffic can be followed"() {
+    await zaty("goto", `${home}/live`);
+    const follow = (...args) => {
+      const child = spawn(zatyPath, ["network", "follow", ...args], { env });
+      const said = { out: "", err: "", stop: () => child.kill() };
+      child.stdout.on("data", (data) => (said.out += data));
+      child.stderr.on("data", (data) => (said.err += data));
+      return said;
+    };
+    const sockets = follow("/socket");
+    const all = follow("--type", "all");
+    // This connection was open before.
+    await until("both to start", async () => {
+      await zaty("eval", "socket.send('early')", "--main");
+      return sockets.out && all.out;
+    });
+    const url = `${home.replace("http:", "ws:")}/socket`;
+    assert.deepEqual(JSON.parse(sockets.out.split("\n")[0]), { type: "websocket", url, direction: "sent", body: "early" });
+    await zaty("network", "start", "data.json");
+    await zaty("reload");
+    await zaty("eval", "fetch('/data.json').then((r) => r.text())", "--main");
+    await until("all of it", () => all.out.includes("data.json") && sockets.out.includes('"last"'));
+    sockets.stop();
+    assert.deepEqual(sockets.out.trim().split("\n").filter((line) => !line.includes("early")).sort().map((line) => JSON.parse(line)), [
+      { type: "websocket", url, direction: "received", body: "AP8=", base64: true },
+      { type: "websocket", url, direction: "received", body: "last" },
+      { type: "websocket", url, direction: "sent", body: "from page" },
+    ]);
+    // One stopped, but the others go on.
+    await zaty("eval", "socket.send('late')", "--main");
+    await until("the last message", () => all.out.includes('"late"'));
+    all.stop();
+    assert.ok(all.out.includes(`{"type":"document","url":"${home}/live"`));
+    assert.match(await zaty("network", "show"), /^1 {2}fetch {2}GET 200 {2}[^ ]*data\.json {2}13 B {2}\{"answer":42\}$/);
+    await zaty("network", "stop");
+
+    await assert.rejects(zaty("network", "follow", "--type", "nope"), /unknown type nope/);
+    const limited = await shell('"$zaty" network follow --timeout 300');
+    assert.deepEqual(limited, { code: 124, out: "", err: "error: timed out" });
+    await zaty("close-tab");
+  },
+
+  async "recording misses nothing, and the page doesn't notice"() {
+    await zaty("goto", home);
+    await zaty("network", "start");
+    await zaty("goto", `${home}/frames`);
+    await until("all frames", async () => (await ok("GET", "/tabs/current")).title === "done");
+    const { entries } = await ok("GET", "/tabs/current/network");
+    const [long, ...others] = entries.filter(({ type }) => type === "fetch");
+    assert.deepEqual([long.size, others], [3_000_000, []]);
+    assert.equal((await ok("GET", `/tabs/current/network?id=${long.id}`)).body, "é".repeat(1_500_000));
+    assert.deepEqual(entries.filter(({ type }) => type === "websocket").map(({ preview }) => preview),
+      ["the same text again and again", "the same text again and again"]);
+    // With the debugger's network events, it would be all of them.
+    const early = await ok("POST", "/tabs/current/eval", { expression: "early", world: "main" });
+    assert.ok(early < 20, `${early} of 40 messages came before their frame had loaded`);
+    await zaty("network", "stop");
+    await zaty("close-tab");
+  },
+
+  async "an action can read its page's traffic from the start"() {
+    await withPlugin(`// @action listen ${home}/live
+      // @network /socket --type websocket
+      zaty.actions.listen = async () => {
+        const said = [];
+        for await (const { direction, body, base64 } of zaty.network()) {
+          said.push(base64 ? "binary" : body);
+          if (said.length === 3) break;
+        }
+        // It starts over, however much has been read.
+        for await (const { body } of zaty.network())
+          if (body === "last") return said.sort();
+      };`, async () => {
+      assert.deepEqual(await ok("POST", `/plugins/${plugin}/listen`), ["binary", "from page", "last"]);
+    });
+  },
+
+  async "a page notices no more in a browser that can record"() {
+    await tests["a page notices nothing while a plugin uses it"]();
+  },
+};
+
 let failures = 0;
+let recordable = false;
 try {
   await zaty("open");
   token = readFileSync(join(data, "main/token"), "utf8");
-  for (const [name, test] of Object.entries(tests)) {
+  for (const [name, test] of Object.entries({ ...tests, ...recording })) {
     if (!new RegExp(process.argv[2] ?? "").test(name)) continue;
+    if (name in recording && !recordable) recordable = Boolean(await zaty("open", "--network", "--restart"));
     const start = Date.now();
     let timer;
     const limit = new Promise((_, reject) => {
@@ -844,5 +907,6 @@ try {
 await zaty("close").catch(() => {});
 await zaty("close", "other").catch(() => {});
 await zaty("close", "updated").catch(() => {});
+await zaty("close", "asked").catch(() => {});
 rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 process.exit(failures ? 1 : 0);

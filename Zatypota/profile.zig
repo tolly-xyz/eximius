@@ -16,6 +16,8 @@ pub const Config = struct {
     user_data_dir: ?[]const u8 = null,
     port: ?u16 = null,
     headless: bool = false,
+    /// whether its traffic can be recorded, which pages have a slight chance to notice
+    network: bool = false,
     /// extra browser flags
     flags: []const []const u8 = &.{},
     /// If there are any, the only sites that zaty will open, read or act on.
@@ -29,6 +31,8 @@ pub const Launch = struct {
     browser: []const u8,
     user_data_dir: []const u8,
     plugins: []const u8,
+    network: bool = false,
+    flags: []const []const u8 = &.{},
 };
 
 pub const Token = [64]u8;

@@ -25,7 +25,7 @@ const Command = struct {
 };
 
 const commands = [_]Command{
-    .{ .name = "open", .usage = "[PROFILE] [URL] [-- BROWSER_FLAG...]", .help = "start a browser in the background", .max = 2, .options = &.{ "headless", "headed", "port=", "browser=", "user-data-dir=" }, .run = open },
+    .{ .name = "open", .usage = "[PROFILE] [URL] [-- BROWSER_FLAG...]", .help = "start a browser in the background; --network lets it record traffic, and --restart reopens a running one with its tabs", .max = 2, .options = &.{ "headless", "headed", "network", "restart", "port=", "browser=", "user-data-dir=" }, .run = open },
     .{ .name = "close", .usage = "[PROFILE]", .help = "quit it", .max = 1, .run = close },
     .{ .name = "list", .help = "list profiles and whether they're running", .run = list },
     .{ .name = "logs", .usage = "[PROFILE] [-f]", .help = "show the browser's and server's log", .max = 1, .options = &.{"f"}, .run = logs },
@@ -78,6 +78,8 @@ const Cli = struct {
     dirs: profiles.Dirs,
     /// whether anything has been printed of what may go on forever
     streaming: bool = false,
+    /// whether we started the browser
+    started: bool = false,
 
     fn arg(c: *Cli, index: usize) ?[]const u8 {
         return if (index < c.args.len) c.args[index] else null;
@@ -252,7 +254,11 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         .dirs = try .init(arena, init.environ_map),
     };
     try command.run(&cli);
-    if (cli.streaming) std.process.exit(0); // rather than wait for exitWithReader
+    // Rather than wait for exitWithReader, or for the browser, which outlives us
+    if (cli.streaming or cli.started) {
+        try out.flush();
+        std.process.exit(0);
+    }
 }
 
 const Parsed = struct {
@@ -361,9 +367,13 @@ fn open(c: *Cli) !void {
     }
     const profile = try c.profile(name);
     try c.options.put(c.arena, "p", profile.name);
-
-    var conf = try profile.config(c.io, c.arena);
     if (c.has("headless") and c.has("headed")) fatal("--headless and --headed contradict each other", .{});
+
+    const client = try c.client();
+    const status = client.status();
+    const again = if (status) |now| c.has("restart") or (c.has("network") and !now.network) else false;
+    var conf = if (again) try runningConfig(c, profile) else try profile.config(c.io, c.arena);
+    if (c.has("network")) conf.network = true;
     if (c.has("headless")) conf.headless = true;
     if (c.has("headed")) conf.headless = false;
     if (c.options.get("browser")) |value| conf.browser = value;
@@ -371,20 +381,108 @@ fn open(c: *Cli) !void {
     if (c.options.get("port")) |value| conf.port = std.fmt.parseInt(u16, value, 10) catch fatal("{s} isn't a port", .{value});
     conf.flags = try std.mem.concat(c.arena, []const u8, &.{ conf.flags, c.rest });
 
-    const client = try c.client();
-    if (client.running()) {
+    if (again) {
+        try restart(c, client, conf);
+    } else if (status != null) {
         const launch = try profile.launch(c.io, c.arena);
         if (launch.headless != conf.headless)
             fatal("{0s} is already running {1s}; `zaty close {0s}` first", .{ profile.name, if (launch.headless) "headless" else "with a window" });
         try c.out.print("{s} is already running\n", .{profile.name});
-    } else try launcher.open(c.init, profile, conf);
+    } else try launcher.open(c.init, profile, conf, .fresh);
 
     const launch = try profile.launch(c.io, c.arena);
     try c.out.print("url: http://127.0.0.1:{d}\nlog: {s}\n", .{ launch.port, try profile.path(c.arena, "log") });
     if (url) |value| try c.printTab(try c.request(.POST, "/tabs", try c.json(.{ .url = value })));
-    try c.out.flush();
-    // Skips waiting for the browser, which outlives us.
-    std.process.exit(0);
+    c.started = true;
+}
+
+/// What a running browser was opened with. Only `network` is as if it was opened now.
+fn runningConfig(c: *Cli, profile: Profile) !profiles.Config {
+    var conf = try profile.config(c.io, c.arena);
+    const launch = try profile.launch(c.io, c.arena);
+    conf.browser = launch.browser;
+    conf.user_data_dir = launch.user_data_dir;
+    conf.port = launch.port;
+    conf.headless = launch.headless;
+    conf.flags = launch.flags;
+    return conf;
+}
+
+/// Closes the browser and opens it differently, with the same tabs. Asks first if
+/// there's anything in them.
+fn restart(c: *Cli, client: Client, conf: profiles.Config) !void {
+    const name = client.profile.name;
+    const before = try allTabs(c);
+    var used: usize = 0;
+    for (before) |tab| used += @intFromBool(!isBlank(tab.url));
+
+    // Anything that would keep it from opening again has to come up now.
+    const env = c.init.environ_map;
+    if (!conf.headless and @import("builtin").os.tag == .linux and !env.contains("DISPLAY") and !env.contains("WAYLAND_DISPLAY"))
+        fatal("{s} has to restart for this, but its window can't be opened from here; run this on its desktop", .{name});
+    if (used > 0 and !c.has("restart")) {
+        const what = "{s} is open, but not in a way that it can record traffic. It has to restart for that. " ++
+            "Its {d} tab{s} will open again, but what's going on in them ends, and unsaved changes may be lost.";
+        const args = .{ name, used, if (used == 1) "" else "s" };
+        if (!try Io.File.stdin().isTty(c.io)) fatal(what ++ " `zaty open {s} --network --restart` does it.", args ++ .{name});
+        std.debug.print(what ++ "\nRestart it now? [y/N] ", args);
+        var buffer: [256]u8 = undefined;
+        var reader: Io.File.Reader = .initStreaming(.stdin(), c.io, &buffer);
+        const answer = std.mem.trim(u8, reader.interface.takeDelimiter('\n') catch null orelse "", " \r");
+        if (!std.ascii.eqlIgnoreCase(answer, "y") and !std.ascii.eqlIgnoreCase(answer, "yes")) fatal("left it as it is", .{});
+    }
+
+    // Fails here, rather than once the browser is closed.
+    if (conf.network) (try launcher.makePipe(c.io, c.arena, client.profile)).close(c.io);
+
+    // Chromium saves its open tabs 2.5 seconds after they change, but not when it quits.
+    if (used > 0) try c.io.sleep(.fromSeconds(3), .awake);
+    try launcher.close(client);
+    try launcher.open(c.init, client.profile, conf, if (used > 0) .restored else .fresh);
+    c.started = true;
+    if (used == 0) return;
+
+    var after = try allTabs(c);
+    for (0..100) |_| {
+        if (after.len >= before.len) break;
+        try c.io.sleep(.fromMilliseconds(50), .awake);
+        after = try allTabs(c);
+    }
+    // They have new numbers, but come in the same order.
+    const chosen = c.tab();
+    for (before, 0..) |tab, i| {
+        if (i >= after.len) {
+            std.log.warn("this tab didn't come back: {s}", .{tab.url});
+            continue;
+        }
+        const id = try std.fmt.allocPrint(c.arena, "{d}", .{after[i].id});
+        if (tab.current) _ = try c.request(.POST, try std.fmt.allocPrint(c.arena, "/tabs/{s}/use", .{id}), null);
+        if (std.mem.eql(u8, chosen, try std.fmt.allocPrint(c.arena, "{d}", .{tab.id}))) try c.options.put(c.arena, "tab", id);
+    }
+    std.debug.print("restarted {s}; its tabs have new numbers\n", .{name});
+}
+
+fn isBlank(url: []const u8) bool {
+    for ([_][]const u8{ "", "about:blank", "chrome://newtab/", "chrome://new-tab-page/" }) |blank|
+        if (std.mem.eql(u8, url, blank)) return true;
+    return false;
+}
+
+/// Makes sure that the browser is one that can record traffic. That's not how it
+/// opens otherwise, as pages have a slight chance to notice.
+fn allowRecording(c: *Cli) !void {
+    const client = try c.client();
+    if (client.status()) |status| {
+        if (status.network) return;
+        var conf = try runningConfig(c, client.profile);
+        conf.network = true;
+        return restart(c, client, conf);
+    }
+    var conf = try client.profile.config(c.io, c.arena);
+    conf.network = true;
+    try launcher.open(c.init, client.profile, conf, .fresh);
+    c.started = true;
+    std.debug.print("opened {s}\n", .{client.profile.name});
 }
 
 fn close(c: *Cli) !void {
@@ -397,7 +495,7 @@ fn list(c: *Cli) !void {
         const client: Client = .{ .init = c.init, .profile = profile };
         if (client.running()) {
             const launch = try profile.launch(c.io, c.arena);
-            try c.out.print("{s: <16} port {d}  {s}  {s}\n", .{ name, launch.port, if (launch.headless) "headless" else "headed  ", launch.browser });
+            try c.out.print("{s: <16} port {d}  {s}  {s}{s}\n", .{ name, launch.port, if (launch.headless) "headless" else "headed  ", launch.browser, if (launch.network) "  can record" else "" });
         } else try c.out.print("{s: <16} not running\n", .{name});
     }
 }
@@ -433,9 +531,7 @@ fn goto(c: *Cli) !void {
     const body = try c.json(.{ .url = url });
     const pinned = c.has("tab") or c.init.environ_map.contains("ZATY_TAB");
     if (!c.has("new")) {
-        const current = try c.request(.GET, "/tabs", null);
-        const all = try std.json.parseFromSliceLeaky([]const Tab, c.arena, current, .{ .ignore_unknown_fields = true });
-        for (all) |tab| if (tab.current or pinned) return c.printTab(try c.tabRequest(.POST, "navigate", body));
+        for (try allTabs(c)) |tab| if (tab.current or pinned) return c.printTab(try c.tabRequest(.POST, "navigate", body));
     }
     try c.printTab(try c.request(.POST, "/tabs", body));
 }
@@ -444,9 +540,12 @@ fn history(c: *Cli) !void {
     try c.act("navigate", .{ .to = c.command.name });
 }
 
+fn allTabs(c: *Cli) ![]const Tab {
+    return std.json.parseFromSliceLeaky([]const Tab, c.arena, try c.request(.GET, "/tabs", null), .{ .ignore_unknown_fields = true });
+}
+
 fn tabs(c: *Cli) !void {
-    const reply = try c.request(.GET, "/tabs", null);
-    for (try std.json.parseFromSliceLeaky([]const Tab, c.arena, reply, .{ .ignore_unknown_fields = true })) |tab|
+    for (try allTabs(c)) |tab|
         try c.out.print("{s} {d}  {s}  {s}\n", .{ if (tab.current) "*" else " ", tab.id, tab.title, tab.url });
 }
 
@@ -560,6 +659,15 @@ fn eval(c: *Cli) !void {
 
 fn network(c: *Cli) !void {
     const types = c.options.get("type");
+    if (std.mem.eql(u8, c.args[0], "start") or std.mem.eql(u8, c.args[0], "follow")) {
+        try allowRecording(c);
+        // It can start before there's a page.
+        if (std.mem.eql(u8, c.tab(), "current")) for (try allTabs(c)) |tab| {
+            if (tab.current) break;
+        } else {
+            _ = try c.request(.POST, "/tabs", "{\"url\":\"about:blank\"}");
+        };
+    }
     if (std.mem.eql(u8, c.args[0], "start")) {
         _ = try c.tabRequest(.POST, "network", try c.json(.{
             .match = c.arg(1),
@@ -637,6 +745,9 @@ fn printEntry(c: *Cli, id: []const u8) !void {
 
 fn runPlugin(c: *Cli) !void {
     if (c.args.len < 2) return describePlugins(c);
+    for (try plugins.all(c.io, c.arena, try c.dirs.plugins(c.arena))) |plugin| if (std.mem.eql(u8, plugin.name, c.args[0])) {
+        if (plugin.action(c.args[1])) |action| if (action.network != null) try allowRecording(c);
+    };
     var values: std.json.ObjectMap = .empty;
     var read_stdin = false;
     for (c.args[2..]) |pair| {

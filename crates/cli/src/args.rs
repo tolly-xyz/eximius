@@ -10,14 +10,22 @@ pub fn command() -> Command {
                 .short('p')
                 .long("profile")
                 .env("ZATY_PROFILE")
+                .hide_env_values(true)
+                .help("Which browser profile to use")
                 .default_value("default")
                 .global(true),
         )
-        .arg(Arg::new("tab").long("tab").global(true))
+        .arg(
+            Arg::new("tab")
+                .long("tab")
+                .help("Which tab to use (ZATY_TAB or the current tab)")
+                .global(true),
+        )
         .arg(
             Arg::new("timeout")
                 .long("timeout")
                 .value_name("MS")
+                .help("How long to wait for an answer (default 30000 ms)")
                 .global(true)
                 .value_parser(clap::value_parser!(u64).range(1..=600000)),
         );
@@ -43,7 +51,7 @@ pub fn command() -> Command {
     fn option(name: &'static str) -> Arg {
         Arg::new(name).long(name)
     }
-    cmd.subcommands([
+    let commands = [
         sub("open", "[PROFILE] [URL] [-- BROWSER_FLAG...]",
             "start a browser in the background; --network lets it record traffic, and --restart reopens a running one with its tabs", 0, 2)
             .arg(Arg::new("flags").last(true).num_args(0..).allow_hyphen_values(true))
@@ -129,5 +137,34 @@ pub fn command() -> Command {
             .after_long_help(include_str!("../../../docs/plugins.md")),
         sub("call", "METHOD PATH [JSON|-]",
             "make a raw API request", 2, 3),
-    ])
+    ];
+
+    // The skill and top-level help both include the full command grammar.
+    // Render into a growable string so even the longest synopsis stays intact.
+    let mut help = String::from("{about}\n\n{usage-heading} {usage}\n\nCommands:\n");
+    for command in &commands {
+        let usage = command.clone().render_usage().to_string();
+        help.push_str("  ");
+        help.push_str(usage.trim_start_matches("Usage: "));
+        for arg in command.get_arguments() {
+            if let Some(name) = arg.get_long() {
+                let flag = format!("--{name}");
+                if !usage.contains(&flag) {
+                    help.push_str(" [");
+                    help.push_str(&flag);
+                    if arg.get_action().takes_values() {
+                        help.push_str("=…");
+                    }
+                    help.push(']');
+                }
+            }
+        }
+        if let Some(about) = command.get_about() {
+            help.push_str("\n      ");
+            help.push_str(&about.to_string());
+        }
+        help.push('\n');
+    }
+    help.push_str("\nA TARGET is a ref from the last snapshot, like e12, or a CSS selector.\n\nOptions:\n{options}");
+    cmd.subcommands(commands).help_template(help)
 }

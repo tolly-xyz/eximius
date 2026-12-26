@@ -1,5 +1,10 @@
 # zatypota
 
+> “The [*Zatypota*] wasp completely hijacks the [*Anelosimus*] spider’s behaviour and
+> brain and makes it do something it would never do…”
+>
+> — Samantha Straus, [UBC News](https://news.ubc.ca/2018/11/newly-discovered-wasp-turns-social-spiders-into-zombies/)
+
 zatypota is a tool for controlling a Chromium browser from the command line, from an
 AI agent or over HTTP. It is built to be hard for websites to detect. The program is
 called `zaty`.

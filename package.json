@@ -13,12 +13,8 @@
     "codegen": "cargo run --locked -p zatypota-xtask",
     "test:native": "cargo build --locked && node test/native.mjs && node test/launcher.mjs"
   },
-  "dependencies": {
-    "solid-js": "^1.9.5"
-  },
   "devDependencies": {
     "@types/chrome": "^0.0.280",
-    "@wxt-dev/module-solid": "^1.1.3",
     "typescript": "^5.8.2",
     "wxt": "^0.19.27"
   }

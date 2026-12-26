@@ -125,7 +125,6 @@ async fn main() -> anyhow::Result<()> {
         if let Some(dir) = dir {
             let _ = zatypota_common::atomic(&dir.join("failure"), &reason);
         }
-        bridge::fatal(&reason)?;
         return Err(error);
     }
     Ok(())

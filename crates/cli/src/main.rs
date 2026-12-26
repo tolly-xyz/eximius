@@ -41,7 +41,8 @@ fn print_tab(t: &Tab) {
     }
 }
 async fn run() -> Result<()> {
-    let matches = args::command().get_matches();
+    let mut app = args::command();
+    let matches = app.get_matches_mut();
     let (cmd, m) = matches.subcommand().unwrap();
     let arg = |k: &str| m.try_get_one::<String>(k).ok().flatten().cloned();
     let has = |k: &str| m.try_get_one::<bool>(k).ok().flatten() == Some(&true);
@@ -124,6 +125,9 @@ async fn run() -> Result<()> {
         }
         "skill" => {
             print!("{}", include_str!("../../../docs/skill.md"));
+            println!("\n## All commands\n\n```");
+            println!("{}", app.render_help());
+            println!("```");
             return Ok(());
         }
         "run" => {

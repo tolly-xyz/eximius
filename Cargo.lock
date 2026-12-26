@@ -1718,6 +1718,7 @@ dependencies = [
  "sha2",
  "tar",
  "tokio",
+ "url",
  "zatypota-api",
  "zatypota-client",
  "zatypota-common",

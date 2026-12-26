@@ -596,7 +596,7 @@ const tests = {
   },
 
   async "commands follow links and tabs"() {
-    await zaty("goto", `${home}/links`);
+    await zaty("goto", home.slice("http://".length) + "/links");
     const [, popup] = (await zaty("click", "a[target]")).match(/opened tab (\d+)/);
     assert.match(await zaty("use", popup), /^\/popup/);
     await zaty("close-tab");
@@ -605,7 +605,13 @@ const tests = {
     assert.match(await zaty("click", "a[href='/next']"), /^\/next\n/);
     assert.match(await zaty("back"), /^\/links\n/);
     assert.match(await zaty("wait", "Hello"), /^\/links\n/);
-    await assert.rejects(zaty("wait", "never", "--timeout", "1000"), /timed out waiting for never/);
+    assert.deepEqual(await shell('"$zaty" wait never --timeout 300'), {
+      code: 124, out: "", err: "error: timed out waiting for never",
+    });
+    assert.deepEqual(await api("POST", "/tabs/current/wait?timeout=300", { text: "never" }), {
+      status: 504, data: { status: 504, error: "timed out waiting for never" },
+    });
+    assert.equal((await api("POST", "/tabs/current/wait", { selector: "[" })).status, 422);
   },
 
   async "profiles run side by side"() {
@@ -726,7 +732,7 @@ const tests = {
     await zaty("eval", "document.cookie = 'kept=yes; max-age=1000'", "--main");
     await zaty("close");
     await assert.rejects(api("GET", "/"));
-    assert.match(await zaty("open", home), new RegExp(`:${port}\\n`));
+    assert.match(await zaty("open", home.slice("http://".length)), new RegExp(`:${port}\\n`));
     await ok("GET", "/tabs");
     assert.equal(await zaty("eval", "document.cookie"), '"kept=yes"');
     assert.match(await zaty("open"), /already running/);

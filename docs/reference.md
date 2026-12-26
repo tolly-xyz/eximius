@@ -41,6 +41,16 @@ sign-in is kept for later runs of the same profile, including headless ones.
 Text on a page may try to give an agent instructions, and this browser may be signed
 in to your accounts. Set `extension.sites` in the profile to limit where an agent can go.
 
+## Addresses
+
+`zaty goto` and `zaty open` accept an absolute URL or a host with an optional port
+and path. They assume HTTPS except for `localhost`, its subdomains and loopback
+IPs. For example, `zaty goto localhost:3000/app` uses HTTP. To use HTTPS on
+loopback, specify it explicitly as in `zaty open work https://[::1]:8443/`.
+
+A single word after `open` names a profile. Use `zaty open http://localhost`
+to open the local server without specifying a port.
+
 ## Profiles
 
 Each profile has its own browser data, port and token, so several can run at once.
@@ -118,6 +128,9 @@ curl -H "Authorization: Bearer $ZATY_TOKEN" $ZATY_URL/tabs
 
 or leave both to `zaty call GET /tabs`. Bodies are JSON objects, and errors look
 like `{"error": "…", "status": 404}`. Add `?timeout=MS` to any request (default 30000).
+
+`POST /tabs/ID/wait` uses the full request timeout. If the condition is still
+unmet, the server returns 504 and `zaty wait` exits with status 124.
 
 `ID` is a tab's number, or `current`. A `target` is a ref or a CSS selector.
 
@@ -258,8 +271,9 @@ ZATY="$PWD/target/debug/zaty" HEADLESS=1 npm run test:e2e
 ```
 
 `nix develop` provides the toolchain and Chromium. `npm run check` builds
-the extension, checks TypeScript, runs the Rust tests, then tests both binaries
-against a simulated native port. `npm run test:e2e` uses real Chromium and
+the extension, checks TypeScript, runs the Rust tests, exercises the packaged
+scripts with simulated browser events and tests both binaries against a simulated
+native port. `npm run test:e2e` uses real Chromium and
 defaults to the release build. Set `BROWSER` to choose its executable.
 
 `npm run codegen` regenerates `Anelosimus/lib/protocol.ts`, `openapi.json` and

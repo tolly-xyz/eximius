@@ -7,7 +7,7 @@
   "scripts": {
     "build:extension": "wxt build && tar -cf .output/extension.tar -C .output/chrome-mv3 .",
     "build": "npm run build:extension && cargo build --release --locked",
-    "check": "npm run build:extension && tsc --noEmit && cargo test --workspace --locked && npm run test:native",
+    "check": "npm run build:extension && tsc --noEmit && cargo test --workspace --locked && node test/extension.mjs && npm run test:native",
     "test:e2e": "node test/e2e.mjs",
     "postinstall": "wxt prepare",
     "codegen": "cargo run --locked -p zatypota-xtask",

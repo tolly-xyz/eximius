@@ -1,3 +1,4 @@
+mod address;
 mod args;
 mod launch;
 mod output;
@@ -62,10 +63,10 @@ async fn run() -> Result<()> {
         .get_one::<u64>("timeout")
         .copied()
         .and_then(NonZeroU64::new);
-    let positional = match cmd {
-        "open" => a.iter().copied().find(|s| !s.contains(':')),
-        "close" | "logs" | "env" => first,
-        _ => None,
+    let (positional, address) = match cmd {
+        "open" => address::open_args(&a)?,
+        "close" | "logs" | "env" => (first, None),
+        _ => (None, None),
     };
     let name = positional.unwrap_or(matches.get_one::<String>("profile").unwrap());
     let p = Profile::new(name)?;
@@ -77,11 +78,6 @@ async fn run() -> Result<()> {
     );
     match cmd {
         "open" => {
-            let url = a.iter().copied().find(|s| s.contains(':'));
-            ensure!(
-                a.len() == usize::from(url.is_some()) + usize::from(positional.is_some()),
-                "usage: zaty open [PROFILE] [URL]"
-            );
             launch::open(&p, Some(m), &mut tab).await?;
             let info = writeln!(
                 io::stdout(),
@@ -89,10 +85,8 @@ async fn run() -> Result<()> {
                 p.launch()?.port,
                 p.dir.join("log").display()
             );
-            if let Some(url) = url {
-                let opened = launch::client(&p)?
-                    .open_tab(timeout, &Open { url: url.into() })
-                    .await?;
+            if let Some(url) = address {
+                let opened = launch::client(&p)?.open_tab(timeout, &Open { url }).await?;
                 print_tab(&opened)?;
             }
             info?;
@@ -164,11 +158,7 @@ async fn run() -> Result<()> {
             return Ok(());
         }
         "goto" => {
-            let url = if a[0].contains(':') {
-                a[0].into()
-            } else {
-                format!("https://{}", a[0])
-            };
+            let url = address::parse(a[0])?;
             if !has("new") && (chosen.is_some() || c.tabs(timeout).await?.iter().any(|t| t.current))
             {
                 c.navigate(

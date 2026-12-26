@@ -99,6 +99,18 @@ try {
       assert.equal((await response).status,200);
     }
   }
+  for (const [args, op, target] of [
+    [["open", "test", "localhost:3000/app", "--headless"], "open", "http://localhost:3000/app"],
+    [["goto", "[::1]:8080", "--tab", "9"], "navigate", "http://[::1]:8080"],
+    [["goto", "example.org/a:b", "--new"], "open", "https://example.org/a:b"],
+  ]) {
+    const command = run(...args);
+    const message = await next();
+    assert.equal(message.command.op, op);
+    assert.equal(message.command.args.url, target);
+    reply(message.id, {id:9, title:"test", url:target, current:true});
+    await command;
+  }
   const tabs = run("tabs");
   const first = await next();
   assert.deepEqual(first.command, {op:"tabs"});

@@ -1,5 +1,5 @@
 import { cdp, detach, openDialog, unlessDialog } from "./debugger";
-import { ANSWERED, HttpError, unlessAborted } from "./errors";
+import { ANSWERED, HttpError, unlessAborted, waitTimeout } from "./errors";
 import { follow, getEntry, listCapture, startCapture, stopCapture, type Line } from "./network";
 import { callPage } from "./page";
 import { runPlugin } from "./plugins";
@@ -140,11 +140,12 @@ async function dispatch(
       case "upload":
         return act(tabId, () => upload(tabId, cmd.args));
       case "wait":
-        return act(tabId, () => callPage(tabId, ["wait"], { ...cmd.args, timeout: timeout - 500 }));
+        await callPage(tabId, ["wait"], { ...cmd.args, timeout });
+        return describe(await getTab(tabId));
       case "eval":
         return evaluate(tabId, cmd.args);
       case "start":
-        return startCapture(tabId, cmd.args);
+        return startCapture(tabId, cmd.args, signal);
       case "follow":
         live();
         return follow(tabId, cmd.args, signal);
@@ -209,7 +210,9 @@ export async function handle(message: Message): Promise<(Reply & { id: number })
 
 async function firstPart(call: Call, request: Request): Promise<Reply> {
   const { signal } = call.abort;
-  const late = request.read ? "timed out" : "timed out; the action may still have taken effect";
+  const late = request.command.op === "wait"
+    ? waitTimeout(request.command.args)
+    : request.read ? "timed out" : "timed out; the action may still have taken effect";
   call.timer = setTimeout(() => call.abort.abort(new HttpError(504, late)), request.timeout);
   const live = () => request.explicit || clearTimeout(call.timer);
   const result = await unlessAborted(signal, dispatch(request, signal, live));

@@ -29,8 +29,7 @@ const MESSAGE_LIMIT = 1000;
 const kept = new Map<number, Kept>();
 
 /** Starts afresh, recording only what the filter lets through. */
-export async function startCapture(tabId: number, filter: Filter) {
-  const before = kept.get(tabId);
+export async function startCapture(tabId: number, filter: Filter, signal: AbortSignal) {
   const capture: Capture = {
     wants: parse(filter),
     add(entry) {
@@ -41,11 +40,14 @@ export async function startCapture(tabId: number, filter: Filter) {
       list.push({ id: ++now.lastId, ...entry });
       if (list.length > limit) list.shift();
     },
-    end: () => kept.delete(tabId),
+    end() {
+      if (kept.get(tabId) === now) kept.delete(tabId);
+    },
     live: false,
   };
   const now: Kept = { capture, lastId: 0, responses: [], messages: [] };
-  await start(tabId, capture);
+  await start(tabId, capture, signal);
+  const before = kept.get(tabId);
   kept.set(tabId, now);
   if (before) stop(tabId, before.capture);
 }
@@ -144,9 +146,7 @@ export async function record(tabId: number, filter: Filter, signal: AbortSignal)
     },
     live: true,
   };
-  signal.throwIfAborted();
-  signal.addEventListener("abort", () => stop(tabId, capture));
-  await start(tabId, capture);
+  await start(tabId, capture, signal);
 
   return async function read(after: number): Promise<{ lines: Line[]; last: number }> {
     while (after === dropped + lines.length) {

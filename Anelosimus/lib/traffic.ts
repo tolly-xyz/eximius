@@ -6,7 +6,7 @@
  * finds them there.
  */
 import { attach } from "./debugger";
-import { HttpError } from "./errors";
+import { HttpError, unlessAborted } from "./errors";
 
 /** Kinds of traffic, by the names that webRequest gives them. */
 const KINDS: Record<string, string> = {
@@ -112,18 +112,22 @@ export function disconnected() {
 }
 
 /** Has everything that happened until now delivered, and says where the log is then. */
-export async function sync(): Promise<number> {
+export async function sync(signal?: AbortSignal): Promise<number> {
   if (!host) throw new HttpError(502, BROKEN);
   push(host);
   const id = ++lastId;
-  const { line, problem } = await new Promise<Synced>((resolve) => {
-    syncs.set(id, resolve);
-    host!.send({ sync: id });
-    setTimeout(resolve, SYNC_TIMEOUT, { synced: id, line: 0, problem: BROKEN });
-  });
-  syncs.delete(id);
-  if (problem) throw new HttpError(502, problem);
-  return line;
+  const { promise, resolve } = Promise.withResolvers<Synced>();
+  syncs.set(id, resolve);
+  const timer = setTimeout(resolve, SYNC_TIMEOUT, { synced: id, line: 0, problem: BROKEN });
+  try {
+    host.send({ sync: id });
+    const { line, problem } = await (signal ? unlessAborted(signal, promise) : promise);
+    if (problem) throw new HttpError(502, problem);
+    return line;
+  } finally {
+    clearTimeout(timer);
+    syncs.delete(id);
+  }
 }
 
 /**
@@ -148,19 +152,37 @@ function tellMode() {
 }
 
 /** Records from when this is done. */
-export async function start(tabId: number, capture: Capture) {
+export async function start(tabId: number, capture: Capture, signal: AbortSignal) {
   if (!allowed) throw new HttpError(409, NOT_OPENED);
+  signal.throwIfAborted();
   await attach(tabId); // as pages that aren't in front may be asleep
+  signal.throwIfAborted();
   const some = captures.get(tabId) ?? new Map<Capture, number>();
   captures.set(tabId, some.set(capture, Infinity));
-  tellMode();
+  const cancel = () => stop(tabId, capture);
+  signal.addEventListener("abort", cancel, { once: true });
   try {
-    some.set(capture, await sync());
+    tellMode();
+    const line = await sync(signal);
+    // A cancellation or debugger detach can remove us during any await.
+    const check = () => {
+      signal.throwIfAborted();
+      if (!some.has(capture)) throw new HttpError(409, "recording ended during startup");
+    };
+    check();
+    some.set(capture, line);
+    for (const [id, claim] of claims) {
+      if (!claim.lasting) continue;
+      await assign(id, claim);
+      check();
+    }
+    // A saved capture outlives the request that started it.
+    if (!capture.live) signal.removeEventListener("abort", cancel);
   } catch (error) {
-    stop(tabId, capture);
+    signal.removeEventListener("abort", cancel);
+    cancel();
     throw error;
   }
-  for (const [id, claim] of claims) if (claim.lasting) await assign(id, claim);
 }
 
 export function stop(tabId: number, capture: Capture) {
@@ -194,6 +216,9 @@ setInterval(() => {
 
 const originOf = (url: string | undefined) => (url && URL.canParse(url) ? new URL(url).origin : undefined);
 
+function isActive(capture: Capture) {
+  return [...captures.values()].some((some) => some.has(capture));
+}
 /** Who wants it. Shared and service workers have no tab, but they do have an origin. */
 function takersIn(tabId: number, { type, url }: Request) {
   return [...(captures.get(tabId)?.keys() ?? [])].filter((capture) => capture.wants(type, url));
@@ -211,8 +236,10 @@ async function takersOf(request: Request): Promise<Capture[]> {
 
 /** Gives the messages of an open connection to whoever wants them now. */
 async function assign(id: number, claim: Claim) {
+  const takers = await takersOf(claim.request);
+  if (claims.get(id) !== claim) return;
   const before = claim.takers;
-  claim.takers = await takersOf(claim.request);
+  claim.takers = takers.filter(isActive);
   if (claim.lost) {
     for (const taker of claim.takers) if (!before.includes(taker)) report(taker, claim);
   } else if (!before.length !== !claim.takers.length)
@@ -264,7 +291,10 @@ function onResponse(details: chrome.webRequest.WebResponseCacheDetails) {
     // Even if nobody wants it now, someone may later.
     ask([]);
     assign(id, claims.get(id)!);
-  } else takersOf(request).then((takers) => takers.length && ask(takers));
+  } else takersOf(request).then((takers) => {
+    const active = takers.filter(isActive);
+    if (active.length) ask(active);
+  });
 }
 
 /** What zaty says about traffic. */

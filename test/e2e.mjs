@@ -106,6 +106,7 @@ const site = createServer(async (req, res) => {
   if (req.url === "/observer") return res.end(readFileSync(join(root, "test/observer.html")));
   res.end(`<title>${req.url}</title><h1>Hello ${req.url}</h1>
     <label>Name <input id=name value=old></label>
+    <textarea id=chat aria-label=Chat onkeydown="if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); window.sentChat = this.value; }"></textarea>
     <button onclick="document.title = 'clicked ' + document.querySelector('#name').value">Go</button>
     <div style="position: relative; width: 100px"><button id=under>Under</button>
     <div style="position: absolute; inset: 0; background: red">cover</div></div>
@@ -260,6 +261,12 @@ const tests = {
     await ok("POST", `${tab}/type`, { target: input, text: "Héllo, World! 🕷", clear: true });
     await ok("POST", `${tab}/click`, { target: go });
     assert.equal((await ok("GET", tab)).title, "clicked Héllo, World! 🕷");
+
+    await ok("POST", `${tab}/type`, { target: "#chat", text: "line 1\nline 2", clear: true });
+    assert.equal(await ok("POST", `${tab}/eval`, { expression: "document.querySelector('#chat').value" }), "line 1\nline 2");
+    assert.equal(await ok("POST", `${tab}/eval`, { expression: "window.sentChat ?? ''", world: "main" }), "");
+    await ok("POST", `${tab}/type`, { target: "#chat", text: "line 1\nline 2", clear: true, submit: true });
+    assert.equal(await ok("POST", `${tab}/eval`, { expression: "window.sentChat ?? ''", world: "main" }), "line 1\nline 2");
 
     const covered = await api("POST", `${tab}/click`, { target: "#under" });
     assert.equal(covered.status, 422);

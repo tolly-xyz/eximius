@@ -113,7 +113,8 @@ export async function press(tabId: number, combo: string) {
 export async function type(tabId: number, text: string) {
   const segments = new Intl.Segmenter().segment(text.replace(/\r\n?/g, "\n"));
   for (const { segment } of segments) {
-    if (segment === "\n") await press(tabId, "Enter");
+    // Shift+Enter inserts a line break without submitting chat boxes; `submit` uses bare Enter.
+    if (segment === "\n") await press(tabId, "Shift+Enter");
     else if (keyFor(segment)) await press(tabId, segment);
     else await cdp(tabId, "Input.insertText", { text: segment });
   }

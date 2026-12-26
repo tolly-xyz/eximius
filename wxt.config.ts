@@ -4,7 +4,6 @@ import { defineConfig } from "wxt";
 export default defineConfig({
   srcDir: "./Anelosimus",
   extensionApi: "chrome",
-  modules: ["@wxt-dev/module-solid"],
   manifest: {
     // zaty adds a random `key` to each profile's copy, so that no two share an ID, and
     // `webRequest` if it's opened to record traffic.

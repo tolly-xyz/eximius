@@ -36,7 +36,7 @@ let
     dontFixup = true;
     impureEnvVars = lib.fetchers.proxyImpureEnvVars ++ [ "NODE_EXTRA_CA_CERTS" ];
     outputHashMode = "recursive";
-    outputHash = "sha256-h77gCfi3A+ivphSCrOsU3njbYkHd4aZzQDJjSBa9+40=";
+    outputHash = "sha256-Fy+AVNQrU5kCRhp4d6JXui1I4UwrhUzbnICNBwt6D0A=";
   };
 in
 stdenv.mkDerivation {

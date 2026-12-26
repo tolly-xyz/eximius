@@ -75,12 +75,11 @@ fn host(init: std.process.Init) !void {
     std.process.exit(0);
 }
 
-/// Reports a startup problem to the log, `zaty open` and the extension's popup.
+/// Reports a startup problem to the log and `zaty open`.
 fn fail(bridge: *Bridge, profile: ?profiles.Profile, comptime format: []const u8, args: anytype) !void {
     const reason = try std.fmt.allocPrint(bridge.gpa, format, args);
     std.log.err("{s}", .{reason});
     if (profile) |p| p.setFailure(bridge.io, bridge.gpa, reason) catch {};
-    try bridge.send(.{ .fatal = reason });
     std.process.exit(1);
 }
 

@@ -5,24 +5,20 @@ import { connected, disconnected, receive } from "@/lib/traffic";
 
 const HOST = "xyz.tolly.zatypota";
 
-export type Status = { port?: number; error?: string };
-
 export default defineBackground(() => {
   let native: chrome.runtime.Port | undefined;
-  let status: Status = {};
+  let listening = false;
 
   // The open port also keeps this service worker alive.
   function connect() {
     if (native) return;
     const port = chrome.runtime.connectNative(HOST);
     native = port;
-    let fatal: string | undefined;
 
     port.onMessage.addListener(async (message) => {
-      if (message.fatal) fatal = message.fatal;
-      else if (message.traffic) receive(message.traffic);
+      if (message.traffic) receive(message.traffic);
       else if (message.listening) {
-        status = { port: message.listening };
+        listening = true;
         connected(port, message.listening, message.push);
       } else {
         const response = await handle(message);
@@ -37,8 +33,8 @@ export default defineBackground(() => {
       }
     });
     port.onDisconnect.addListener(() => {
-      const crashed = status.port !== undefined;
-      status = { error: fatal ?? chrome.runtime.lastError?.message ?? "zatypota quit" };
+      const crashed = listening;
+      listening = false;
       native = undefined;
       disconnected();
       cancelAll();
@@ -55,11 +51,6 @@ export default defineBackground(() => {
   chrome.alarms.onAlarm.addListener(connect);
 
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
-    if (message.op === "status") {
-      if (message.retry) connect();
-      reply(status);
-      return;
-    }
     // A plugin asking for what only we can give it.
     const tabId = sender.tab?.id;
     const { op, args = {}, who } = message;

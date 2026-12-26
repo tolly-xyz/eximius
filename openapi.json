@@ -1986,7 +1986,7 @@
             "in": "query",
             "name": "format",
             "schema": {
-              "type": "string"
+              "$ref": "#/components/schemas/ImageFormat"
             }
           },
           {
@@ -3991,7 +3991,7 @@
             "type": "string"
           },
           "world": {
-            "type": "string",
+            "$ref": "#/components/schemas/World",
             "nullable": true
           }
         },
@@ -4014,11 +4014,25 @@
         },
         "additionalProperties": false
       },
+      "ImageFormat": {
+        "type": "string",
+        "enum": [
+          "png",
+          "jpeg"
+        ]
+      },
+      "MouseButton": {
+        "type": "string",
+        "enum": [
+          "left",
+          "right"
+        ]
+      },
       "Navigate": {
         "type": "object",
         "properties": {
           "to": {
-            "type": "string",
+            "$ref": "#/components/schemas/Navigation",
             "nullable": true
           },
           "url": {
@@ -4027,6 +4041,14 @@
           }
         },
         "additionalProperties": false
+      },
+      "Navigation": {
+        "type": "string",
+        "enum": [
+          "back",
+          "forward",
+          "reload"
+        ]
       },
       "Open": {
         "type": "object",
@@ -4044,7 +4066,7 @@
         "type": "object",
         "properties": {
           "button": {
-            "type": "string",
+            "$ref": "#/components/schemas/MouseButton",
             "nullable": true
           },
           "count": {
@@ -4271,6 +4293,13 @@
           }
         },
         "additionalProperties": false
+      },
+      "World": {
+        "type": "string",
+        "enum": [
+          "isolated",
+          "main"
+        ]
       }
     },
     "securitySchemes": {

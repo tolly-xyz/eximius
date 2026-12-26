@@ -75,6 +75,12 @@ try {
   assert.equal((await request("/tabs", {url:"x".repeat(950*1024)})).status, 413);
   assert.equal((await request("/plugins/demo/go", {})).status, 400);
   assert.equal((await request("/tabs/current/eval", {expression:2})).status, 400);
+  for (const [path, body] of [
+    ["/tabs/current/navigate", {to:"up"}],
+    ["/tabs/current/click", {target:"a", button:"middle"}],
+    ["/tabs/current/eval", {expression:"1", world:"other"}],
+    ["/tabs/current/screenshot?format=gif"],
+  ]) assert.equal((await request(path, body)).status, 400, path);
   // Every browser operation in the published spec must reach the right
   // native command. A local response here would also catch route drift.
   const spec = JSON.parse(readFileSync(new URL("../openapi.json", import.meta.url)));
@@ -170,7 +176,14 @@ try {
   await next();
   stream.stdout.destroy();
   assert.deepEqual(await next(), {id:sub.id,cancel:true});
-  console.log("ok    native frames, auth, validation, SDK, CLI, concurrent requests, streaming, cancellation");
+  // EOF on the native port must also stop a host with an open HTTP request.
+  const pendingAtEof = request("/tabs").catch(() => {});
+  assert.equal((await next()).command.op, "tabs");
+  const stopped = once(child, "exit");
+  child.stdin.end();
+  assert.deepEqual(await stopped, [0, null]);
+  await pendingAtEof;
+  console.log("ok    native frames, auth, validation, SDK, CLI, concurrency, cancellation and shutdown");
 } finally {
   clearTimeout(timer);
   child.stdin.end();

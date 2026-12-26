@@ -22,23 +22,26 @@ struct App {
     push: Option<traffic::Push>,
 }
 #[derive(Debug)]
-struct Error(u16, String);
+struct Error(StatusCode, String);
 type Result<T> = std::result::Result<T, Error>;
 impl Error {
     fn closed() -> Self {
-        Self(502, "couldn't reach the extension".into())
+        Self(
+            StatusCode::BAD_GATEWAY,
+            "couldn't reach the extension".into(),
+        )
     }
 }
 impl<E: Into<anyhow::Error>> From<E> for Error {
     fn from(e: E) -> Self {
-        Self(400, e.into().to_string())
+        Self(StatusCode::BAD_REQUEST, e.into().to_string())
     }
 }
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         (
-            StatusCode::from_u16(self.0).unwrap(),
-            Json(json!({"status":self.0,"error":self.1})),
+            self.0,
+            Json(json!({"status":self.0.as_u16(),"error":self.1})),
         )
             .into_response()
     }
@@ -86,9 +89,12 @@ async fn handle(app: &App, req: Request<Incoming>) -> Result<Response> {
         ("GET", "/plugins") => return Ok(Json(plugins::all(&app.launch.plugins)?).into_response()),
         _ => {}
     }
-    let body = to_bytes(Body::new(body), 900 * 1024)
-        .await
-        .map_err(|_| Error(413, "request body is over 900 KiB".into()))?;
+    let body = to_bytes(Body::new(body), 900 * 1024).await.map_err(|_| {
+        Error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body is over 900 KiB".into(),
+        )
+    })?;
     let request = routes::parse(app, method, path, query, &body, timeout)?;
     let start = std::time::Instant::now();
     let res = app.bridge.send(request).await?;
@@ -109,7 +115,7 @@ async fn serve(app: Arc<App>, req: Request<Incoming>) -> io::Result<Response> {
     if !authorized(&req, &app.token)? {
         return Ok((
             [(axum::http::header::CONNECTION, "close")],
-            Error(401, "unauthorized".into()),
+            Error(StatusCode::UNAUTHORIZED, "unauthorized".into()),
         )
             .into_response());
     }
@@ -136,7 +142,8 @@ async fn host(dir: Option<PathBuf>) -> anyhow::Result<()> {
     )?;
     let token = zatypota_common::secret(&dir.join("token"))?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", launch.port)).await?;
-    let (bridge, push) = bridge::Bridge::start(launch.port, &dir, launch.network)?;
+    let (shutdown, mut closed) = tokio::sync::mpsc::channel(1);
+    let (bridge, push) = bridge::Bridge::start(launch.port, &dir, launch.network, shutdown)?;
     let app = Arc::new(App {
         dir,
         launch,
@@ -145,7 +152,14 @@ async fn host(dir: Option<PathBuf>) -> anyhow::Result<()> {
         push,
     });
     loop {
-        let Ok((tcp, _)) = listener.accept().await else {
+        // Either end of the native port closing ends this host. Returning
+        // drops the listener and lets the runtime cancel pending HTTP calls.
+        let accepted = tokio::select! {
+            biased;
+            _ = closed.recv() => return Ok(()),
+            result = listener.accept() => result,
+        };
+        let Ok((tcp, _)) = accepted else {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             continue;
         };

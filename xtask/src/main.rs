@@ -10,6 +10,10 @@ fn main() -> anyhow::Result<()> {
         Tab,
         ApiError,
         Open,
+        Navigation,
+        MouseButton,
+        World,
+        ImageFormat,
         Navigate,
         Place,
         TypeText,
@@ -39,8 +43,28 @@ generator.subschema_for::<$t>();
 settings.with_replacement(stringify!($t),concat!("zatypota_api::",stringify!($t)),std::iter::empty());
 )*};}
     register!(
-        Status, Tab, ApiError, Open, Navigate, Place, TypeText, Press, Select, Upload, Scroll,
-        Wait, Evaluate, Answer, Filter, Argument, Action, Plugin
+        Status,
+        Tab,
+        ApiError,
+        Open,
+        Navigation,
+        MouseButton,
+        World,
+        ImageFormat,
+        Navigate,
+        Place,
+        TypeText,
+        Press,
+        Select,
+        Upload,
+        Scroll,
+        Wait,
+        Evaluate,
+        Answer,
+        Filter,
+        Argument,
+        Action,
+        Plugin
     );
     let mut doc = json!({"openapi":"3.0.3","info":{"title":"Zatypota","version":env!("CARGO_PKG_VERSION")},"paths":{},"security":[{"token":[]}],"components":{"schemas":generator.definitions(),"securitySchemes":{"token":{"type":"http","scheme":"bearer"}}}});
     for row in include_str!("routes.txt").lines() {
@@ -55,6 +79,7 @@ settings.with_replacement(stringify!($t),concat!("zatypota_api::",stringify!($t)
         }
         for k in fields.chain(["timeout"]) {
             let schema = match k {
+                "format" if id == "screenshot" => schema("ImageFormat"),
                 "timeout" => json!({"type":"integer","minimum":1,"maximum":600000}),
                 "id" | "after" => json!({"type":"integer","minimum":0}),
                 _ => json!({"type":"string"}),

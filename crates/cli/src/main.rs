@@ -180,7 +180,11 @@ async fn run() -> Result<()> {
                 timeout,
                 &Navigate {
                     url: None,
-                    to: Some(cmd.into()),
+                    to: Some(match cmd {
+                        "back" => Navigation::Back,
+                        "forward" => Navigation::Forward,
+                        _ => Navigation::Reload,
+                    }),
                 },
             )
             .await?
@@ -212,10 +216,10 @@ async fn run() -> Result<()> {
                     let jpeg = file.to_lowercase();
                     c.screenshot(
                         t,
-                        Some(if jpeg.ends_with(".jpg") || jpeg.ends_with(".jpeg") {
-                            "jpeg"
+                        Some(&if jpeg.ends_with(".jpg") || jpeg.ends_with(".jpeg") {
+                            ImageFormat::Jpeg
                         } else {
-                            "png"
+                            ImageFormat::Png
                         }),
                         timeout,
                     )
@@ -248,7 +252,7 @@ async fn run() -> Result<()> {
                     None
                 },
                 y: second.map(str::parse).transpose()?,
-                button: has("right").then(|| "right".into()),
+                button: has("right").then_some(MouseButton::Right),
                 count: has("double").then_some(2),
             };
             if cmd == "click" {
@@ -363,7 +367,7 @@ async fn run() -> Result<()> {
                     timeout,
                     &Evaluate {
                         expression: a[0].into(),
-                        world: has("main").then(|| "main".into())
+                        world: has("main").then_some(World::Main)
                     }
                 )
                 .await?

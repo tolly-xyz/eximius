@@ -1081,7 +1081,7 @@ impl Client {
     pub async fn screenshot<'a>(
         &'a self,
         tab: &'a str,
-        format: Option<&'a str>,
+        format: Option<&'a zatypota_api::ImageFormat>,
         timeout: Option<::std::num::NonZeroU64>,
     ) -> Result<ResponseValue<ByteStream>, Error<zatypota_api::ApiError>> {
         let url = format!(

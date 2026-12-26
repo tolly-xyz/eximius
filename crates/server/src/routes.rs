@@ -1,5 +1,6 @@
 use crate::{App, Error, Result};
 use anyhow::{bail, ensure};
+use axum::http::StatusCode;
 use serde_json::Value;
 use url::Url;
 use zatypota_api::*;
@@ -22,7 +23,12 @@ impl Query {
             s.parse()
                 .ok()
                 .filter(|n| (1..=600000).contains(n))
-                .ok_or_else(|| Error(400, "timeout must be 1-600000 milliseconds".into()))
+                .ok_or_else(|| {
+                    Error(
+                        StatusCode::BAD_REQUEST,
+                        "timeout must be 1-600000 milliseconds".into(),
+                    )
+                })
         })
     }
 }
@@ -49,11 +55,11 @@ fn validate(c: &Command) -> anyhow::Result<()> {
         Open(o) => {
             Url::parse(&o.url).map_err(|_| anyhow::anyhow!("url must be an absolute URL"))?;
         }
-        Navigate(n) => match (&n.url, n.to.as_deref()) {
+        Navigate(n) => match (&n.url, n.to) {
             (Some(url), None) => {
                 Url::parse(url)?;
             }
-            (None, Some("back" | "forward" | "reload")) => {}
+            (None, Some(_)) => {}
             _ => bail!("give a url or a navigation direction"),
         },
         Click(p) | Hover(p) => {
@@ -68,10 +74,6 @@ fn validate(c: &Command) -> anyhow::Result<()> {
                 matches!(p.count, None | Some(1 | 2)),
                 "count must be 1 or 2"
             );
-            ensure!(
-                matches!(p.button.as_deref(), None | Some("left" | "right")),
-                "button must be left or right"
-            )
         }
         Type(t) => ensure!(
             t.clear != Some(true) || t.target.is_some(),
@@ -88,14 +90,6 @@ fn validate(c: &Command) -> anyhow::Result<()> {
         Wait(w) => ensure!(
             w.text.is_some() || w.selector.is_some() || w.url.is_some(),
             "give text, selector or url"
-        ),
-        Eval(e) => ensure!(
-            matches!(e.world.as_deref(), None | Some("main" | "isolated")),
-            "world must be isolated or main"
-        ),
-        Screenshot(s) => ensure!(
-            matches!(s.format.as_str(), "png" | "jpeg"),
-            "format must be png or jpeg"
         ),
         Start(f) | Follow(f) => validate_filter(f)?,
         Run(i) => {
@@ -116,19 +110,35 @@ fn plugin(app: &App, name: &str, action: &str, args: Value, q: &Query) -> Result
         if let Some(id) = q.get(key)
             && !valid_tab(&id)
         {
-            return Err(Error(404, format!("no tab {id}")));
+            return Err(Error(StatusCode::NOT_FOUND, format!("no tab {id}")));
         }
     }
     let dir = &app.launch.plugins;
     let path = dir.join(format!("{name}.js"));
     if !plugins::valid(name) || !path.is_file() {
-        return Err(Error(404, plugins::missing(dir, &plugins::all(dir)?, name)));
+        return Err(Error(
+            StatusCode::NOT_FOUND,
+            plugins::missing(dir, &plugins::all(dir)?, name),
+        ));
     }
-    let src = plugins::source(&path)
-        .map_err(|e| Error(422, format!("cannot read {}: {e}", path.display())))?;
+    let src = plugins::source(&path).map_err(|e| {
+        Error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("cannot read {}: {e}", path.display()),
+        )
+    })?;
     let p = plugins::parse(name, &src);
     let action = plugins::action(&p, action)
-        .map_err(|e| Error(if p.error.is_some() { 422 } else { 404 }, e.to_string()))?
+        .map_err(|e| {
+            Error(
+                if p.error.is_some() {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                } else {
+                    StatusCode::NOT_FOUND
+                },
+                e.to_string(),
+            )
+        })?
         .clone();
     plugins::check(name, &action, &args)?;
     let script = format!("zatyPlugins[\"{name}\"] = (zaty, console) => {{\n{src}\n}};\n");
@@ -162,17 +172,25 @@ pub fn parse(
     let parts: Vec<&str> = decoded.iter().map(|v| v.as_ref()).collect();
     let body: Value = serde_json::from_slice(if bytes.is_empty() { b"{}" } else { bytes })?;
     if !body.is_object() {
-        return Err(Error(400, "the request body must be a JSON object".into()));
+        return Err(Error(
+            StatusCode::BAD_REQUEST,
+            "the request body must be a JSON object".into(),
+        ));
     }
     let mut tab = None;
-    let missing = || Error(404, format!("no route for {method} {path}"));
+    let missing = || {
+        Error(
+            StatusCode::NOT_FOUND,
+            format!("no route for {method} {path}"),
+        )
+    };
     let command = match (method, parts.as_slice()) {
         ("GET", ["tabs"]) => Command::Tabs,
         ("POST", ["tabs"]) => Command::Open(serde_json::from_value(body)?),
         ("POST", ["plugins", name, action]) => plugin(app, name, action, body, &q)?,
         (_, ["tabs", id, rest @ ..]) if rest.len() <= 1 => {
             if !valid_tab(id) {
-                return Err(Error(404, format!("no tab {id}")));
+                return Err(Error(StatusCode::NOT_FOUND, format!("no tab {id}")));
             }
             tab = Some(id.to_string());
             let target = q.get("target");
@@ -190,7 +208,11 @@ pub fn parse(
                 }),
                 ("GET", "text") => Command::Text(Snapshot { target, find: None }),
                 ("GET", "screenshot") => Command::Screenshot(Screenshot {
-                    format: q.get("format").unwrap_or("png".into()),
+                    format: q
+                        .get("format")
+                        .map(|v| serde_json::from_value(Value::String(v)))
+                        .transpose()?
+                        .unwrap_or(ImageFormat::Png),
                 }),
                 ("POST", "click") => Command::Click(serde_json::from_value(body)?),
                 ("POST", "hover") => Command::Hover(serde_json::from_value(body)?),

@@ -14,7 +14,7 @@ hyper = {version="1",features=["http1","server"]}
 hyper-util = {version="0.1",features=["tokio","service"]}
 clap = {version="4",features=["derive","env","string"]}
 reqwest = {version="0.13",default-features=false,features=["json","query","stream"]}
-tokio = {version="1",features=["full"]}
+tokio = {version="1.55",features=["macros","net","rt","sync","time"]}
 serde = {version="1",features=["derive"]}
 serde_json = {version="1",features=["raw_value","preserve_order"]}
 ts-rs = {version="12",features=["serde-json-impl"]}
@@ -22,7 +22,8 @@ schemars = "0.8"
 thiserror = "2"
 base64 = "0.22"
 sha2 = "0.10"
-rustix = {version="1",features=["fs","process","event","pipe","rand","stdio","termios"]}
+rustix = {version="1",features=["fs","process"]}
+getrandom = {version="0.4",features=["std"]}
 flate2 = "1"
 tar = "0.4"
 futures-util = "0.3"

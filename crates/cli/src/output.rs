@@ -179,22 +179,26 @@ pub fn network(v: &Value, id: Option<&str>, after: Option<u64>) -> Result<()> {
 
 /// When stdout is piped to head, even a silent action should be cancelled.
 async fn reader_closed() {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    let stdout = io::stdout();
-    loop {
-        tokio::time::sleep(std::time::Duration::from_millis(75)).await;
-        let mut fds = [PollFd::new(&stdout, PollFlags::empty())];
-        if poll(
-            &mut fds,
-            Some(&Timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            }),
-        )
-        .is_ok()
-            && fds[0].revents().intersects(PollFlags::ERR | PollFlags::HUP)
-        {
+    use std::os::fd::AsFd;
+    use tokio::io::{Interest, unix::AsyncFd};
+
+    // Register for notifications only. Don't change the flags on inherited
+    // stdout or issue reads on it. Regular files cannot lose a reader.
+    let interest = Interest::READABLE | Interest::WRITABLE | Interest::ERROR;
+    let Ok(fd) = io::stdout().as_fd().try_clone_to_owned() else {
+        return std::future::pending().await;
+    };
+    // SAFETY: AsyncFd owns the duplicated descriptor for its entire lifetime.
+    // It cannot be closed or replaced by another user of stdout.
+    let Ok(stdout) = (unsafe { AsyncFd::register_with_interest(fd, interest) }) else {
+        return std::future::pending().await;
+    };
+    while let Ok(mut guard) = stdout.ready(interest).await {
+        let ready = guard.ready();
+        if ready.is_error() || ready.is_write_closed() {
             return;
         }
+        guard.clear_ready();
     }
+    std::future::pending().await
 }

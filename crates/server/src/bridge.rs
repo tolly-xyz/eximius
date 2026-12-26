@@ -1,7 +1,7 @@
 //! One reader and one writer per native port. Dropping a pending HTTP future
 //! (including a response body) also releases its slot in the extension.
 use crate::{Error, Result, traffic::Traffic};
-use axum::{body::Body, response::Response};
+use axum::{body::Body, http::StatusCode, response::Response};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -93,6 +93,7 @@ impl Bridge {
         port: u16,
         dir: &std::path::Path,
         network: bool,
+        shutdown: mpsc::Sender<()>,
     ) -> anyhow::Result<(Self, Option<crate::traffic::Push>)> {
         let (out, rx) = mpsc::channel(64);
         let pending = Pending::default();
@@ -107,14 +108,15 @@ impl Bridge {
             message["push"] = json!(path.path);
         }
         out.try_send(serde_json::to_vec(&message)?)?;
+        let writer_closed = shutdown.clone();
         std::thread::spawn(move || {
             let _ = write_loop(rx);
-            std::process::exit(0)
+            let _ = writer_closed.try_send(());
         });
         let reader = pending.clone();
         std::thread::spawn(move || {
             let _ = read_loop(reader, traffic);
-            std::process::exit(0)
+            let _ = shutdown.try_send(());
         });
         Ok((
             Self {
@@ -130,7 +132,10 @@ impl Bridge {
         req.id = id;
         let bytes = serde_json::to_vec(&req)?;
         if bytes.len() > 1024 * 1024 {
-            return Err(Error(413, "request is too big for native messaging".into()));
+            return Err(Error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request is too big for native messaging".into(),
+            ));
         }
         let (tx, rx) = mpsc::channel(1);
         self.pending.lock().unwrap().insert(id, tx);
@@ -147,7 +152,12 @@ impl Bridge {
             call.rx.recv(),
         )
         .await
-        .map_err(|_| Error(504, "the extension didn't answer in time".into()))?
+        .map_err(|_| {
+            Error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "the extension didn't answer in time".into(),
+            )
+        })?
         .ok_or_else(Error::closed)?;
         call.done = !r.more;
         let body = if r.more {

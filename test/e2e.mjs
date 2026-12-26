@@ -281,7 +281,7 @@ const tests = {
     assert.equal(await ok("POST", `${tab}/eval`, { expression: "typeof pageVariable" }), "undefined");
     assert.equal(await ok("POST", `${tab}/eval`, { expression: "pageVariable", world: "main" }), 7);
     assert.equal((await api("POST", `${tab}/eval`, { expression: "nope()" })).status, 422);
-    assert.equal((await api("POST", `${tab}/wait?timeout=500`, { text: "never" })).status, 422);
+    assert.equal((await api("POST", `${tab}/wait?timeout=500`, { text: "never" })).status, 504);
     await ok("DELETE", tab);
   },
 

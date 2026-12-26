@@ -122,6 +122,19 @@ try {
   assert.deepEqual(first.command, {op:"tabs"});
   reply(first.id, [{id:9, title:"hello", url:"about:blank", current:true}]);
   assert.equal((await tabs).stdout, "* 9  hello  about:blank\n");
+  const show = run("network", "show", "--after", "0");
+  const listing = await next();
+  assert.equal(listing.command.args.after, 0);
+  reply(listing.id, {missing:0, entries:[
+    {id:1,type:"fetch",method:"GET",status:200,url:"http://localhost/",size:2,preview:"{}"},
+    {id:2,type:"websocket",direction:"sent",url:"ws://localhost/",size:1,binary:true},
+  ]});
+  assert.equal((await show).stdout, "1  fetch  GET 200  http://localhost/  2 B  {}\n2  websocket  sent  ws://localhost/  1 B  (binary)\n");
+  const readBody = run("network", "show", "1");
+  const entry = await next();
+  assert.equal(entry.command.args.id, 1);
+  reply(entry.id, {id:1,body:"{}"});
+  assert.equal((await readBody).stdout, "{}\n");
   const slow = run("eval", "work()", "--main", "--tab", "9", "--timeout", "1234");
   const a = await next();
   assert.equal(a.tab, "9");

@@ -2,16 +2,18 @@ use anyhow::{Context, Result, bail, ensure};
 use url::{Host, ParseError, Url};
 use zatypota_common::plugins;
 
-pub fn open_args<'a>(args: &[&'a str]) -> Result<(Option<&'a str>, Option<String>)> {
+pub fn open_args(args: &[impl AsRef<str>]) -> Result<(Option<&str>, Option<String>)> {
     // A lone profile name is ambiguous with a single-label DNS name.
     let (profile, target) = match args {
         [] => return Ok((None, None)),
-        [name] if plugins::valid(name) => return Ok((Some(name), None)),
+        [name] if plugins::valid(name.as_ref()) => return Ok((Some(name.as_ref()), None)),
         [target] => (None, target),
-        [name, target] | [target, name] if plugins::valid(name) => (Some(*name), target),
+        [name, target] | [target, name] if plugins::valid(name.as_ref()) => {
+            (Some(name.as_ref()), target)
+        }
         _ => bail!("usage: zaty open [PROFILE] [URL]"),
     };
-    Ok((profile, Some(parse(target)?)))
+    Ok((profile, Some(parse(target.as_ref())?)))
 }
 
 pub fn parse(input: &str) -> Result<String> {

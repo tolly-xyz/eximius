@@ -1,148 +1,291 @@
-use clap::{Arg, ArgAction, Command};
-pub fn command() -> Command {
-    let cmd = Command::new("zaty")
-        .version(env!("CARGO_PKG_VERSION"))
-        .about("Drive a browser over HTTP")
-        .subcommand_required(true)
-        .arg_required_else_help(true)
-        .arg(
-            Arg::new("profile")
-                .short('p')
-                .long("profile")
-                .env("ZATY_PROFILE")
-                .hide_env_values(true)
-                .help("Which browser profile to use")
-                .default_value("default")
-                .global(true),
-        )
-        .arg(
-            Arg::new("tab")
-                .long("tab")
-                .help("Which tab to use (ZATY_TAB or the current tab)")
-                .global(true),
-        )
-        .arg(
-            Arg::new("timeout")
-                .long("timeout")
-                .value_name("MS")
-                .help("How long to wait for an answer (default 30000 ms)")
-                .global(true)
-                .value_parser(clap::value_parser!(u64).range(1..=600000)),
-        );
+use clap::{Args, Command, CommandFactory, Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+use zatypota_api::{Filter, Place};
 
-    // Keep the printed command grammar next to positional limits and flags.
-    fn sub(name: &'static str, usage: &str, help: &'static str, min: usize, max: usize) -> Command {
-        let mut sub = Command::new(name)
-            .about(help)
-            .override_usage(format!("zaty {name} {usage}").trim_end().to_owned());
-        if max > 0 {
-            sub = sub.arg(
-                Arg::new("args")
-                    .num_args(min..=max)
-                    .required(min != 0)
-                    .allow_negative_numbers(true),
-            );
+#[derive(Parser)]
+#[command(name = "zaty", version, about = "Drive a browser over HTTP")]
+pub struct Cli {
+    /// Which browser profile to use
+    #[arg(
+        short,
+        long,
+        env = "ZATY_PROFILE",
+        hide_env_values = true,
+        default_value = "default",
+        global = true
+    )]
+    pub profile: String,
+    /// Which tab to use (ZATY_TAB or the current tab)
+    #[arg(long, global = true)]
+    pub tab: Option<String>,
+    /// How long to wait for an answer (default 30000 ms)
+    #[arg(long, value_name = "MS", global = true, value_parser = clap::value_parser!(u64).range(1..=600000))]
+    pub timeout: Option<u64>,
+    #[command(subcommand)]
+    pub command: Local,
+}
+
+#[derive(Subcommand)]
+pub enum Local {
+    /// start a browser in the background; --network lets it record traffic, and --restart reopens a running one with its tabs
+    #[command(override_usage = "zaty open [PROFILE] [URL] [-- BROWSER_FLAG...]")]
+    Open(OpenOptions),
+    /// quit it
+    #[command(override_usage = "zaty close [PROFILE]")]
+    Close { name: Option<String> },
+    /// list profiles and whether they're running
+    #[command(override_usage = "zaty list")]
+    List,
+    /// show the browser's and server's log
+    #[command(override_usage = "zaty logs [PROFILE] [-f]")]
+    Logs {
+        name: Option<String>,
+        #[arg(short = 'f')]
+        follow: bool,
+    },
+    /// print ZATY_URL and ZATY_TOKEN, for other HTTP clients
+    #[command(override_usage = "zaty env [PROFILE]")]
+    Env { name: Option<String> },
+    /// print instructions for AI agents, as a SKILL.md
+    #[command(override_usage = "zaty skill")]
+    Skill,
+    #[command(flatten)]
+    Browser(Browser),
+}
+
+#[derive(Subcommand)]
+pub enum Browser {
+    /// go to a page, in the current tab or a new one
+    #[command(override_usage = "zaty goto URL [--new]")]
+    Goto {
+        url: String,
+        #[arg(long)]
+        new: bool,
+    },
+    /// go back
+    #[command(override_usage = "zaty back")]
+    Back,
+    /// go forward
+    #[command(override_usage = "zaty forward")]
+    Forward,
+    /// reload the page
+    #[command(override_usage = "zaty reload")]
+    Reload,
+    /// list tabs; * marks the current one
+    #[command(override_usage = "zaty tabs")]
+    Tabs,
+    /// make a tab the current one
+    #[command(override_usage = "zaty use TAB")]
+    Use { number: String },
+    /// close a tab
+    #[command(override_usage = "zaty close-tab [TAB]")]
+    CloseTab { number: Option<String> },
+    /// outline the page, or part of it, with refs like [e12]
+    #[command(override_usage = "zaty snapshot [TARGET]")]
+    Snapshot { target: Option<String> },
+    /// show only the parts of the snapshot around some text
+    #[command(override_usage = "zaty find TEXT")]
+    Find { text: String },
+    /// print the page's plain text, or an element's
+    #[command(override_usage = "zaty text [TARGET]")]
+    Text { target: Option<String> },
+    /// save a picture of the visible page (screenshot.png)
+    #[command(override_usage = "zaty screenshot [FILE]")]
+    Screenshot {
+        #[arg(default_value = "screenshot.png")]
+        file: String,
+    },
+    /// click an element or a point
+    #[command(override_usage = "zaty click TARGET | X Y")]
+    Click {
+        #[command(flatten)]
+        point: Point,
+        #[arg(long)]
+        double: bool,
+        #[arg(long)]
+        right: bool,
+    },
+    /// move the mouse there
+    #[command(override_usage = "zaty hover TARGET | X Y")]
+    Hover(Point),
+    /// replace a field's content; - reads stdin
+    #[command(override_usage = "zaty fill TARGET TEXT|-|--secret")]
+    Fill {
+        target: String,
+        #[command(flatten)]
+        input: TextInput,
+    },
+    /// type into whatever has focus; - reads stdin
+    #[command(override_usage = "zaty type TEXT|-|--secret")]
+    Type(TextInput),
+    /// press a key, such as Enter or Control+A
+    #[command(override_usage = "zaty press KEY")]
+    Press { key: String },
+    /// choose from a drop-down, by label or value
+    #[command(override_usage = "zaty select TARGET OPTION")]
+    Select { target: String, option: String },
+    /// choose files for a file input
+    #[command(override_usage = "zaty upload TARGET FILE...")]
+    Upload {
+        target: String,
+        #[arg(required=true,num_args=1..=99)]
+        files: Vec<PathBuf>,
+    },
+    /// scroll down by some pixels, or up if negative
+    #[command(override_usage = "zaty scroll DISTANCE [TARGET]")]
+    Scroll {
+        distance: f64,
+        target: Option<String>,
+    },
+    /// wait until the page has some text, an element or a URL
+    #[command(override_usage = "zaty wait [TEXT]")]
+    Wait {
+        text: Option<String>,
+        #[arg(long)]
+        selector: Option<String>,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        gone: bool,
+    },
+    /// show or answer an alert, confirm or prompt
+    #[command(override_usage = "zaty dialog [accept [TEXT] | dismiss]")]
+    Dialog {
+        answer: Option<Dialog>,
+        text: Option<String>,
+    },
+    /// run code apart from the page's own scripts, or among them with --main
+    #[command(override_usage = "zaty eval JAVASCRIPT")]
+    Eval {
+        expression: String,
+        #[arg(long)]
+        main: bool,
+    },
+    /// record fetches and live messages, list them, or print one in full; follow prints each in full as it comes
+    #[command(
+        override_usage = "zaty network start [URL_PART] [--type=…] | show [NUMBER] [--after=…] | stop | follow [URL_PART] [--type=…]",
+        subcommand
+    )]
+    Network(Network),
+    /// run a plugin's action, or say which there are; NAME=- reads stdin
+    #[command(override_usage="zaty run [PLUGIN [ACTION [NAME=VALUE...]]]", after_long_help=include_str!("../../../docs/plugins.md"))]
+    Run {
+        plugin: Option<String>,
+        action: Option<String>,
+        #[arg(num_args=0..=98)]
+        args: Vec<String>,
+    },
+    /// make a raw API request
+    #[command(override_usage = "zaty call METHOD PATH [JSON|-]")]
+    Call {
+        method: String,
+        path: String,
+        body: Option<String>,
+    },
+}
+
+#[derive(Args, Default)]
+pub struct OpenOptions {
+    #[arg(num_args=0..=2)]
+    pub targets: Vec<String>,
+    #[arg(last = true, allow_hyphen_values = true)]
+    pub flags: Vec<String>,
+    #[arg(long, conflicts_with = "headed")]
+    pub headless: bool,
+    #[arg(long)]
+    pub headed: bool,
+    #[arg(long)]
+    pub network: bool,
+    #[arg(long)]
+    pub restart: bool,
+    #[arg(long)]
+    pub port: Option<u16>,
+    #[arg(long)]
+    pub browser: Option<String>,
+    #[arg(long)]
+    pub user_data_dir: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct Point {
+    target_or_x: String,
+    y: Option<f64>,
+}
+
+impl Point {
+    pub fn place(self) -> anyhow::Result<Place> {
+        let (target, x) = match self.y {
+            Some(_) => (None, Some(self.target_or_x.parse()?)),
+            None => (Some(self.target_or_x), None),
+        };
+        Ok(Place {
+            target,
+            x,
+            y: self.y,
+            button: None,
+            count: None,
+        })
+    }
+}
+
+#[derive(Args)]
+pub struct TextInput {
+    pub text: Option<String>,
+    #[arg(long)]
+    pub submit: bool,
+    #[arg(long)]
+    pub secret: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Dialog {
+    Accept,
+    Dismiss,
+}
+
+#[derive(Subcommand)]
+pub enum Network {
+    Start(Capture),
+    Show {
+        number: Option<u32>,
+        #[arg(long)]
+        after: Option<u64>,
+    },
+    Stop,
+    Follow(Capture),
+}
+
+#[derive(Args)]
+pub struct Capture {
+    url_part: Option<String>,
+    #[arg(long = "type", value_delimiter = ',')]
+    types: Option<Vec<String>>,
+}
+
+impl From<Capture> for Filter {
+    fn from(input: Capture) -> Self {
+        Self {
+            r#match: input.url_part,
+            types: input.types,
         }
-        sub
     }
-    fn flag(name: &'static str) -> Arg {
-        Arg::new(name).long(name).action(ArgAction::SetTrue)
-    }
-    fn option(name: &'static str) -> Arg {
-        Arg::new(name).long(name)
-    }
-    let commands = [
-        sub("open", "[PROFILE] [URL] [-- BROWSER_FLAG...]",
-            "start a browser in the background; --network lets it record traffic, and --restart reopens a running one with its tabs", 0, 2)
-            .arg(Arg::new("flags").last(true).num_args(0..).allow_hyphen_values(true))
-            .arg(flag("headless"))
-            .arg(flag("headed"))
-            .arg(flag("network"))
-            .arg(flag("restart"))
-            .arg(option("port"))
-            .arg(option("browser"))
-            .arg(option("user-data-dir")),
-        sub("close", "[PROFILE]",
-            "quit it", 0, 1),
-        sub("list", "",
-            "list profiles and whether they're running", 0, 0),
-        sub("logs", "[PROFILE] [-f]",
-            "show the browser's and server's log", 0, 1)
-            .arg(Arg::new("f").short('f').action(ArgAction::SetTrue)),
-        sub("env", "[PROFILE]",
-            "print ZATY_URL and ZATY_TOKEN, for other HTTP clients", 0, 1),
-        sub("skill", "",
-            "print instructions for AI agents, as a SKILL.md", 0, 0),
-        sub("goto", "URL [--new]",
-            "go to a page, in the current tab or a new one", 1, 1)
-            .arg(flag("new")),
-        sub("back", "",
-            "go back", 0, 0),
-        sub("forward", "",
-            "go forward", 0, 0),
-        sub("reload", "",
-            "reload the page", 0, 0),
-        sub("tabs", "",
-            "list tabs; * marks the current one", 0, 0),
-        sub("use", "TAB",
-            "make a tab the current one", 1, 1),
-        sub("close-tab", "[TAB]",
-            "close a tab", 0, 1),
-        sub("snapshot", "[TARGET]",
-            "outline the page, or part of it, with refs like [e12]", 0, 1),
-        sub("find", "TEXT",
-            "show only the parts of the snapshot around some text", 1, 1),
-        sub("text", "[TARGET]",
-            "print the page's plain text, or an element's", 0, 1),
-        sub("screenshot", "[FILE]",
-            "save a picture of the visible page (screenshot.png)", 0, 1),
-        sub("click", "TARGET | X Y",
-            "click an element or a point", 1, 2)
-            .arg(flag("double"))
-            .arg(flag("right")),
-        sub("hover", "TARGET | X Y",
-            "move the mouse there", 1, 2),
-        sub("fill", "TARGET TEXT|-|--secret",
-            "replace a field's content; - reads stdin", 1, 2)
-            .arg(flag("submit"))
-            .arg(flag("secret")),
-        sub("type", "TEXT|-|--secret",
-            "type into whatever has focus; - reads stdin", 0, 1)
-            .arg(flag("submit"))
-            .arg(flag("secret")),
-        sub("press", "KEY",
-            "press a key, such as Enter or Control+A", 1, 1),
-        sub("select", "TARGET OPTION",
-            "choose from a drop-down, by label or value", 2, 2),
-        sub("upload", "TARGET FILE...",
-            "choose files for a file input", 2, 100),
-        sub("scroll", "DISTANCE [TARGET]",
-            "scroll down by some pixels, or up if negative", 1, 2),
-        sub("wait", "[TEXT]",
-            "wait until the page has some text, an element or a URL", 0, 1)
-            .arg(option("selector"))
-            .arg(option("url"))
-            .arg(flag("gone")),
-        sub("dialog", "[accept [TEXT] | dismiss]",
-            "show or answer an alert, confirm or prompt", 0, 2),
-        sub("eval", "JAVASCRIPT",
-            "run code apart from the page's own scripts, or among them with --main", 1, 1)
-            .arg(flag("main")),
-        sub("network", "start [URL_PART] | show [NUMBER] | stop | follow [URL_PART]",
-            "record fetches and live messages, list them, or print one in full; follow prints each in full as it comes", 1, 2)
-            .arg(option("type"))
-            .arg(option("after")),
-        sub("run", "[PLUGIN [ACTION [NAME=VALUE...]]]",
-            "run a plugin's action, or say which there are; NAME=- reads stdin", 0, 100)
-            .after_long_help(include_str!("../../../docs/plugins.md")),
-        sub("call", "METHOD PATH [JSON|-]",
-            "make a raw API request", 2, 3),
-    ];
+}
 
+pub fn command() -> Command {
+    // Preserve negative positional values, including expressions such as `eval -1`.
+    let cmd = Cli::command().mut_subcommands(|command| {
+        command.mut_args(|arg| {
+            if arg.is_positional() {
+                arg.allow_negative_numbers(true)
+            } else {
+                arg
+            }
+        })
+    });
     // The skill and top-level help both include the full command grammar.
     // Render into a growable string so even the longest synopsis stays intact.
     let mut help = String::from("{about}\n\n{usage-heading} {usage}\n\nCommands:\n");
-    for command in &commands {
+    for command in cmd.get_subcommands() {
         let usage = command.clone().render_usage().to_string();
         help.push_str("  ");
         help.push_str(usage.trim_start_matches("Usage: "));
@@ -166,5 +309,5 @@ pub fn command() -> Command {
         help.push('\n');
     }
     help.push_str("\nA TARGET is a ref from the last snapshot, like e12, or a CSS selector.\n\nOptions:\n{options}");
-    cmd.subcommands(commands).help_template(help)
+    cmd.help_template(help)
 }

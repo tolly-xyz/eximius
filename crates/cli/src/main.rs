@@ -3,7 +3,8 @@ mod args;
 mod launch;
 mod output;
 use anyhow::{Context, Result, bail, ensure};
-use futures_util::StreamExt;
+use args::{Browser, Cli, Dialog, Local, Network};
+use clap::FromArgMatches;
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -43,61 +44,76 @@ fn print_tab(t: &Tab) -> io::Result<()> {
     }
     Ok(())
 }
+async fn ensure_running(profile: &Profile) -> Result<()> {
+    let name = &profile.name;
+    ensure!(
+        launch::status(profile).await.is_some(),
+        "{name} isn't running; start it with `zaty open {name}`"
+    );
+    Ok(())
+}
+
+fn type_text(target: Option<String>, options: args::TextInput) -> Result<TypeText> {
+    let text = match (options.secret, options.text) {
+        (true, Some(_)) => {
+            bail!("--secret reads the text from stdin, so that it stays out of the command")
+        }
+        (true, None) => stdin()?,
+        (false, Some(value)) => input(&value)?,
+        (false, None) => bail!("give text or -"),
+    };
+    Ok(TypeText {
+        clear: Some(target.is_some()),
+        target,
+        text,
+        secret: Some(options.secret),
+        submit: Some(options.submit),
+    })
+}
+
 async fn run() -> Result<()> {
     let mut app = args::command();
-    let matches = app.get_matches_mut();
-    let (cmd, m) = matches.subcommand().unwrap();
-    let arg = |k: &str| m.try_get_one::<String>(k).ok().flatten().cloned();
-    let has = |k: &str| m.try_get_one::<bool>(k).ok().flatten() == Some(&true);
-    let a: Vec<&str> = m
-        .try_get_many::<String>("args")
-        .ok()
-        .flatten()
-        .into_iter()
-        .flatten()
-        .map(String::as_str)
-        .collect();
-    let first = a.first().copied();
-    let second = a.get(1).copied();
-    let timeout = m
-        .get_one::<u64>("timeout")
-        .copied()
-        .and_then(NonZeroU64::new);
-    let (positional, address) = match cmd {
-        "open" => address::open_args(&a)?,
-        "close" | "logs" | "env" => (first, None),
+    let cli = Cli::from_arg_matches_mut(&mut app.get_matches_mut())?;
+    let timeout = cli.timeout.and_then(NonZeroU64::new);
+    let (positional, address) = match &cli.command {
+        Local::Open(options) => address::open_args(&options.targets)?,
+        Local::Close { name } | Local::Logs { name, .. } | Local::Env { name } => {
+            (name.as_deref(), None)
+        }
         _ => (None, None),
     };
-    let name = positional.unwrap_or(matches.get_one::<String>("profile").unwrap());
-    let p = Profile::new(name)?;
-    let chosen = arg("tab").or_else(|| env::var("ZATY_TAB").ok());
+    let profile = Profile::new(positional.unwrap_or(&cli.profile))?;
+    let explicit = cli.tab.is_some();
+    let chosen = cli.tab.or_else(|| env::var("ZATY_TAB").ok());
     let mut tab = chosen.clone().unwrap_or("current".into());
     ensure!(
         tab == "current" || tab.parse::<u32>().is_ok(),
         "{tab} isn't a tab; see `zaty tabs`"
     );
-    match cmd {
-        "open" => {
-            launch::open(&p, Some(m), &mut tab).await?;
+    let command = match cli.command {
+        Local::Open(options) => {
+            launch::open(&profile, Some(&options), &mut tab).await?;
             let info = writeln!(
                 io::stdout(),
                 "url: http://127.0.0.1:{}\nlog: {}",
-                p.launch()?.port,
-                p.dir.join("log").display()
+                profile.launch()?.port,
+                profile.dir.join("log").display()
             );
             if let Some(url) = address {
-                let opened = launch::client(&p)?.open_tab(timeout, &Open { url }).await?;
+                let opened = launch::client(&profile)?
+                    .open_tab(timeout, &Open { url })
+                    .await?;
                 print_tab(&opened)?;
             }
             info?;
             return Ok(());
         }
-        "close" => return launch::close(&p).await,
-        "list" => {
+        Local::Close { .. } => return launch::close(&profile).await,
+        Local::List => {
             for n in launch::profiles()? {
-                let p = Profile::new(&n)?;
-                if launch::status(&p).await.is_some() {
-                    let l = p.launch()?;
+                let profile = Profile::new(&n)?;
+                if launch::status(&profile).await.is_some() {
+                    let l = profile.launch()?;
                     println!(
                         "{n:<16} port {}  {:<8}  {}{}",
                         l.port,
@@ -111,353 +127,335 @@ async fn run() -> Result<()> {
             }
             return Ok(());
         }
-        "logs" => {
+        Local::Logs { follow, .. } => {
             let mut tail = std::process::Command::new("tail");
             tail.args(["-n", "+1"]);
-            if has("f") {
+            if follow {
                 tail.arg("-f");
             }
-            return Err(tail.arg(p.dir.join("log")).exec().into());
+            return Err(tail.arg(profile.dir.join("log")).exec().into());
         }
-        "skill" => {
+        Local::Skill => {
             print!("{}", include_str!("../../../docs/skill.md"));
             println!("\n## All commands\n\n```");
             println!("{}", app.render_help());
             println!("```");
             return Ok(());
         }
-        "run" => {
-            let list = plugins::all(&p.plugins)?;
-            if a.len() < 2 {
-                return output::describe(&p, &list, first);
-            }
-            if let Some(plugin) = list.iter().find(|v| v.name == a[0])
-                && plugins::action(plugin, a[1])?.network.is_some()
-            {
-                launch::open(&p, None, &mut tab).await?;
-            }
-        }
-        "network" if matches!(first, Some("follow" | "start")) => {
-            launch::open(&p, None, &mut tab).await?
-        }
-        _ => {}
-    }
-    ensure!(
-        launch::status(&p).await.is_some(),
-        "{name} isn't running; start it with `zaty open {name}`"
-    );
-    let c = launch::client(&p)?;
-    let t = &tab;
-    let result = match cmd {
-        "env" => {
+        Local::Env { .. } => {
+            ensure_running(&profile).await?;
             println!(
                 "export ZATY_URL=http://127.0.0.1:{}\nexport ZATY_TOKEN={}",
-                p.launch()?.port,
-                p.token()?
+                profile.launch()?.port,
+                profile.token()?
             );
             return Ok(());
         }
-        "goto" => {
-            let url = address::parse(a[0])?;
-            if !has("new") && (chosen.is_some() || c.tabs(timeout).await?.iter().any(|t| t.current))
-            {
-                c.navigate(
-                    t,
+        Local::Browser(command) => command,
+    };
+
+    let recording = matches!(
+        command,
+        Browser::Network(Network::Start(_) | Network::Follow(_))
+    );
+    if recording {
+        launch::open(&profile, None, &mut tab).await?;
+    }
+    if let Browser::Run { plugin, action, .. } = &command {
+        let list = plugins::all(&profile.plugins)?;
+        let (Some(name), Some(action)) = (plugin, action) else {
+            return output::describe(&profile, &list, plugin.as_deref());
+        };
+        if let Some(plugin) = list.iter().find(|v| v.name == *name)
+            && plugins::action(plugin, action)?.network.is_some()
+        {
+            launch::open(&profile, None, &mut tab).await?;
+        }
+    }
+    ensure_running(&profile).await?;
+    let client = launch::client(&profile)?;
+    let current = &tab;
+    let result = match command {
+        Browser::Goto { url, new } => {
+            let url = address::parse(&url)?;
+            if !new && (chosen.is_some() || client.tabs(timeout).await?.iter().any(|t| t.current)) {
+                client
+                    .navigate(
+                        current,
+                        timeout,
+                        &Navigate {
+                            url: Some(url),
+                            to: None,
+                        },
+                    )
+                    .await?
+            } else {
+                client.open_tab(timeout, &Open { url }).await?
+            }
+        }
+        Browser::Back | Browser::Forward | Browser::Reload => {
+            let direction = if matches!(command, Browser::Back) {
+                Navigation::Back
+            } else if matches!(command, Browser::Forward) {
+                Navigation::Forward
+            } else {
+                Navigation::Reload
+            };
+            client
+                .navigate(
+                    current,
                     timeout,
                     &Navigate {
-                        url: Some(url),
-                        to: None,
+                        url: None,
+                        to: Some(direction),
                     },
                 )
                 .await?
-            } else {
-                c.open_tab(timeout, &Open { url }).await?
-            }
         }
-        "back" | "forward" | "reload" => {
-            c.navigate(
-                t,
-                timeout,
-                &Navigate {
-                    url: None,
-                    to: Some(match cmd {
-                        "back" => Navigation::Back,
-                        "forward" => Navigation::Forward,
-                        _ => Navigation::Reload,
-                    }),
-                },
-            )
-            .await?
-        }
-        "tabs" => {
-            for row in c.tabs(timeout).await?.iter() {
+        Browser::Tabs => {
+            for row in client.tabs(timeout).await?.iter() {
                 println!(
                     "{} {}  {}  {}",
                     if row.current { "*" } else { " " },
                     row.id,
                     row.title.as_deref().unwrap_or_default(),
                     row.url.as_deref().unwrap_or_default()
-                )
+                );
             }
             return Ok(());
         }
-        "use" => c.use_tab(a[0], timeout).await?,
-        "close-tab" => {
-            c.close_tab(first.unwrap_or(t), timeout).await?;
+        Browser::Use { number } => client.use_tab(&number, timeout).await?,
+        Browser::CloseTab { number } => {
+            client
+                .close_tab(number.as_deref().unwrap_or(current), timeout)
+                .await?;
             return Ok(());
         }
-        "snapshot" | "find" | "text" | "screenshot" => {
-            let file = first.unwrap_or("screenshot.png");
-            let stream = match cmd {
-                "snapshot" => c.snapshot(t, None, first, timeout).await?,
-                "find" => c.snapshot(t, first, None, timeout).await?,
-                "text" => c.text(t, first, timeout).await?,
-                _ => {
-                    let jpeg = file.to_lowercase();
-                    c.screenshot(
-                        t,
-                        Some(&if jpeg.ends_with(".jpg") || jpeg.ends_with(".jpeg") {
-                            ImageFormat::Jpeg
-                        } else {
-                            ImageFormat::Png
-                        }),
-                        timeout,
-                    )
+        Browser::Snapshot { target } => {
+            return output::bytes(
+                client
+                    .snapshot(current, None, target.as_deref(), timeout)
                     .await?
-                }
-            };
-            let mut bytes = vec![];
-            let mut data = stream.into_inner().into_inner();
-            while let Some(piece) = data.next().await {
-                bytes.extend_from_slice(&piece?)
-            }
-            if cmd == "screenshot" {
-                fs::write(file, bytes)?;
-                println!("{file}")
-            } else {
-                output::line(&bytes)?
-            }
-            return Ok(());
-        }
-        "click" | "hover" => {
-            let place = Place {
-                target: if a.len() == 1 {
-                    Some(a[0].into())
-                } else {
-                    None
-                },
-                x: if a.len() == 2 {
-                    Some(a[0].parse()?)
-                } else {
-                    None
-                },
-                y: second.map(str::parse).transpose()?,
-                button: has("right").then_some(MouseButton::Right),
-                count: has("double").then_some(2),
-            };
-            if cmd == "click" {
-                c.click(t, timeout, &place).await?
-            } else {
-                c.hover(t, timeout, &place).await?
-            }
-        }
-        "fill" | "type" => {
-            let fill = cmd == "fill";
-            let secret = has("secret");
-            let given = a.get(usize::from(fill));
-            ensure!(
-                !secret || given.is_none(),
-                "--secret reads the text from stdin, so that it stays out of the command"
-            );
-            let text = if secret {
-                stdin()?
-            } else {
-                input(given.context("give text or -")?)?
-            };
-            c.type_text(
-                t,
-                timeout,
-                &TypeText {
-                    target: fill.then(|| a[0].into()),
-                    text,
-                    clear: Some(fill),
-                    secret: Some(secret),
-                    submit: Some(has("submit")),
-                },
+                    .into_inner(),
+                None,
             )
-            .await?
+            .await;
         }
-        "press" => c.press(t, timeout, &Press { key: a[0].into() }).await?,
-        "select" => {
-            c.select(
-                t,
-                timeout,
-                &Select {
-                    target: a[0].into(),
-                    option: a[1].into(),
-                },
+        Browser::Find { text } => {
+            return output::bytes(
+                client
+                    .snapshot(current, Some(&text), None, timeout)
+                    .await?
+                    .into_inner(),
+                None,
             )
-            .await?
+            .await;
         }
-        "upload" => {
-            let files = a[1..]
+        Browser::Text { target } => {
+            return output::bytes(
+                client
+                    .text(current, target.as_deref(), timeout)
+                    .await?
+                    .into_inner(),
+                None,
+            )
+            .await;
+        }
+        Browser::Screenshot { file } => {
+            let lower = file.to_lowercase();
+            let format = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                ImageFormat::Jpeg
+            } else {
+                ImageFormat::Png
+            };
+            let bytes = client.screenshot(current, Some(&format), timeout).await?;
+            return output::bytes(bytes.into_inner(), Some(&file)).await;
+        }
+        Browser::Click {
+            point,
+            double,
+            right,
+        } => {
+            let mut place = point.place()?;
+            place.button = right.then_some(MouseButton::Right);
+            place.count = double.then_some(2);
+            client.click(current, timeout, &place).await?
+        }
+        Browser::Hover(point) => client.hover(current, timeout, &point.place()?).await?,
+        Browser::Fill { target, input } => {
+            client
+                .type_text(current, timeout, &type_text(Some(target), input)?)
+                .await?
+        }
+        Browser::Type(input) => {
+            client
+                .type_text(current, timeout, &type_text(None, input)?)
+                .await?
+        }
+        Browser::Press { key } => client.press(current, timeout, &Press { key }).await?,
+        Browser::Select { target, option } => {
+            client
+                .select(current, timeout, &Select { target, option })
+                .await?
+        }
+        Browser::Upload { target, files } => {
+            let files = files
                 .iter()
-                .map(|f| fs::canonicalize(f).map(|p| p.to_string_lossy().into_owned()))
+                .map(|file| fs::canonicalize(file).map(|path| path.to_string_lossy().into_owned()))
                 .collect::<io::Result<_>>()?;
-            c.upload(
-                t,
-                timeout,
-                &Upload {
-                    target: a[0].into(),
-                    files,
-                },
-            )
-            .await?
+            client
+                .upload(current, timeout, &Upload { target, files })
+                .await?
         }
-        "scroll" => {
-            c.scroll(
-                t,
-                timeout,
-                &Scroll {
-                    dy: Some(a[0].parse()?),
-                    dx: None,
-                    target: second.map(String::from),
-                },
-            )
-            .await?
-        }
-        "wait" => {
-            c.wait(
-                t,
-                timeout,
-                &Wait {
-                    text: first.map(String::from),
-                    url: arg("url"),
-                    selector: arg("selector"),
-                    gone: Some(has("gone")),
-                },
-            )
-            .await?
-        }
-        "dialog" if first.is_none() => {
-            println!("{}", c.dialog(t, timeout).await?.into_inner());
-            return Ok(());
-        }
-        "dialog" => {
-            ensure!(
-                matches!(a[0], "accept" | "dismiss"),
-                "expected accept or dismiss"
-            );
-            c.answer(
-                t,
-                timeout,
-                &Answer {
-                    accept: a[0] == "accept",
-                    text: second.map(String::from),
-                },
-            )
-            .await?
-        }
-        "eval" => {
-            writeln!(
-                io::stdout(),
-                "{}",
-                c.eval(
-                    t,
+        Browser::Scroll { distance, target } => {
+            client
+                .scroll(
+                    current,
                     timeout,
-                    &Evaluate {
-                        expression: a[0].into(),
-                        world: has("main").then_some(World::Main)
-                    }
+                    &Scroll {
+                        dy: Some(distance),
+                        dx: None,
+                        target,
+                    },
                 )
                 .await?
-                .into_inner()
-            )?;
+        }
+        Browser::Wait {
+            text,
+            url,
+            selector,
+            gone,
+        } => {
+            client
+                .wait(
+                    current,
+                    timeout,
+                    &Wait {
+                        text,
+                        url,
+                        selector,
+                        gone: Some(gone),
+                    },
+                )
+                .await?
+        }
+        Browser::Dialog { answer: None, .. } => {
+            println!("{}", client.dialog(current, timeout).await?.into_inner());
             return Ok(());
         }
-        "network" => {
-            if matches!(first, Some("start" | "follow"))
-                && tab == "current"
-                && !c.tabs(timeout).await?.iter().any(|t| t.current)
-            {
-                c.open_tab(
+        Browser::Dialog {
+            answer: Some(answer),
+            text,
+        } => {
+            client
+                .answer(
+                    current,
                     timeout,
-                    &Open {
-                        url: "about:blank".into(),
+                    &Answer {
+                        accept: matches!(answer, Dialog::Accept),
+                        text,
+                    },
+                )
+                .await?
+        }
+        Browser::Eval { expression, main } => {
+            let result = client
+                .eval(
+                    current,
+                    timeout,
+                    &Evaluate {
+                        expression,
+                        world: main.then_some(World::Main),
                     },
                 )
                 .await?;
-            }
-            let filter = Filter {
-                r#match: second.map(String::from),
-                types: arg("type").map(|s| s.split(',').map(String::from).collect()),
-            };
-            match a[0] {
-                "start" => {
-                    c.start_network(t, timeout, &filter).await?;
-                }
-                "stop" => {
-                    c.stop_network(t, timeout).await?;
-                }
-                "follow" => {
-                    return output::stream(
-                        c.follow(t, &filter, timeout.map(NonZeroU64::get)).await?,
-                        true,
+            writeln!(io::stdout(), "{}", result.into_inner())?;
+            return Ok(());
+        }
+        Browser::Network(action) => {
+            if recording
+                && current == "current"
+                && !client.tabs(timeout).await?.iter().any(|t| t.current)
+            {
+                client
+                    .open_tab(
+                        timeout,
+                        &Open {
+                            url: "about:blank".into(),
+                        },
                     )
-                    .await;
-                }
-                "show" => {
-                    let after = arg("after").map(|s| s.parse()).transpose()?;
-                    let v = c
-                        .network(t, after, second.map(str::parse).transpose()?, timeout)
+                    .await?;
+            }
+            match action {
+                Network::Start(filter) => {
+                    client
+                        .start_network(current, timeout, &filter.into())
                         .await?;
-                    output::network(&v, second, after)?
                 }
-                _ => bail!("expected start, stop, follow or show"),
+                Network::Stop => {
+                    client.stop_network(current, timeout).await?;
+                }
+                Network::Follow(filter) => {
+                    let stream = client
+                        .follow(current, &filter.into(), timeout.map(NonZeroU64::get))
+                        .await?;
+                    return output::stream(stream, true).await;
+                }
+                Network::Show { number, after } => {
+                    let data = client
+                        .network(current, after, number.map(u64::from), timeout)
+                        .await?;
+                    output::network(data.into_inner(), number, after)?;
+                }
             }
             return Ok(());
         }
-        "run" => {
+        Browser::Run {
+            plugin,
+            action,
+            args: pairs,
+        } => {
+            let plugin = plugin.context("missing plugin")?;
+            let action = action.context("missing action")?;
             ensure!(
-                plugins::valid(a[0]) && plugins::valid(a[1]),
+                plugins::valid(&plugin) && plugins::valid(&action),
                 "invalid plugin or action"
             );
             let mut args = json!({});
             let mut read = false;
-            for pair in &a[2..] {
-                let (k, v) = pair
+            for pair in pairs {
+                let (key, value) = pair
                     .split_once('=')
                     .with_context(|| format!("{pair} should be NAME=VALUE"))?;
-                if v == "-" {
+                if value == "-" {
                     ensure!(!read, "only one argument can come from stdin");
-                    read = true
+                    read = true;
                 }
-                args[k] = Value::String(input(v)?);
+                args[key] = Value::String(input(value)?);
             }
-            let explicit = arg("tab").is_some();
-            let stream = c
+            let stream = client
                 .plugin_stream(
-                    a[0],
-                    a[1],
+                    &plugin,
+                    &action,
                     &args,
-                    explicit.then_some(t.as_str()),
-                    (!explicit && chosen.is_some()).then_some(t.as_str()),
+                    explicit.then_some(tab.as_str()),
+                    (!explicit && chosen.is_some()).then_some(tab.as_str()),
                     timeout.map(NonZeroU64::get),
                 )
                 .await?;
             return output::stream(stream, true).await;
         }
-        "call" => {
-            let (method, mut path, body) = (
-                a[0],
-                a[1].to_string(),
-                a.get(2).map(|v| input(v)).transpose()?,
-            );
+        Browser::Call {
+            method,
+            mut path,
+            body,
+        } => {
+            let body = body.as_deref().map(input).transpose()?;
             if let Some(ms) = timeout {
                 path.push(if path.contains('?') { '&' } else { '?' });
                 path.push_str(&format!("timeout={ms}"))
             }
-            let res = c.request(method, &path, body).await?;
+            let res = client.request(&method, &path, body).await?;
             if res
                 .headers()
                 .get("content-type")
@@ -469,7 +467,6 @@ async fn run() -> Result<()> {
             io::stdout().write_all(&bytes)?;
             return Ok(());
         }
-        _ => unreachable!(),
     };
     print_tab(&result)?;
     Ok(())

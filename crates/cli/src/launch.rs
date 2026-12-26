@@ -1,6 +1,6 @@
+use crate::args::OpenOptions;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD};
-use clap::ArgMatches;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -290,7 +290,7 @@ async fn start(p: &Profile, l: &Launch, restore: bool) -> Result<()> {
     let _ = child.wait();
     bail!("the extension didn't connect; see `zaty logs {}`", p.name)
 }
-pub async fn open(p: &Profile, opts: Option<&ArgMatches>, tab: &mut String) -> Result<()> {
+pub async fn open(p: &Profile, opts: Option<&OpenOptions>, tab: &mut String) -> Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -303,15 +303,16 @@ pub async fn open(p: &Profile, opts: Option<&ArgMatches>, tab: &mut String) -> R
             atomic(&path, random()?)?;
         }
     }
-    let flag = |k: &str| opts.is_some_and(|m| m.get_flag(k));
-    let val = |k: &str| opts.and_then(|m| m.get_one::<String>(k)).cloned();
+    let implicit = opts.is_none();
+    let defaults = OpenOptions::default();
+    let opts = opts.unwrap_or(&defaults);
     let name = &p.name;
     let running = status(p).await;
-    let network = opts.is_none() || flag("network");
+    let network = implicit || opts.network;
     let restart = running
         .as_ref()
-        .is_some_and(|s| flag("restart") || (network && !s.network));
-    if opts.is_none() && running.is_some() && !restart {
+        .is_some_and(|s| opts.restart || (network && !s.network));
+    if implicit && running.is_some() && !restart {
         return Ok(());
     }
     let mut c = p.settings()?;
@@ -325,11 +326,7 @@ pub async fn open(p: &Profile, opts: Option<&ArgMatches>, tab: &mut String) -> R
         };
         c.server.port = Some(prev.port)
     }
-    ensure!(
-        !(flag("headed") && flag("headless")),
-        "--headed and --headless contradict each other"
-    );
-    let headless = flag("headless") || (!flag("headed") && c.browser.headless);
+    let headless = opts.headless || (!opts.headed && c.browser.headless);
     if running.is_some() && !restart {
         let old = p.launch()?;
         ensure!(
@@ -345,8 +342,9 @@ pub async fn open(p: &Profile, opts: Option<&ArgMatches>, tab: &mut String) -> R
         let _ = writeln!(io::stdout(), "{name} is already running");
         return Ok(());
     }
-    let mut user = val("user-data-dir")
-        .map(PathBuf::from)
+    let mut user = opts
+        .user_data_dir
+        .clone()
         .or(c.browser.user_data_dir)
         .unwrap_or_else(|| p.dir.join("browser"));
     if let Ok(rest) = user.strip_prefix("~") {
@@ -354,19 +352,13 @@ pub async fn open(p: &Profile, opts: Option<&ArgMatches>, tab: &mut String) -> R
     }
     fs::create_dir_all(&user)?;
     let mut flags = c.browser.flags;
-    if let Some(rest) = opts.and_then(|m| m.get_many::<String>("flags")) {
-        flags.extend(rest.cloned())
-    }
+    flags.extend_from_slice(&opts.flags);
     let l = Launch {
         user_data_dir: user.canonicalize()?,
-        port: port(
-            p,
-            val("port")
-                .map(|s| s.parse())
-                .transpose()?
-                .or(c.server.port),
-        )?,
-        browser: val("browser")
+        port: port(p, opts.port.or(c.server.port))?,
+        browser: opts
+            .browser
+            .clone()
             .or(c.browser.executable)
             .or_else(browser)
             .context("couldn't find Chromium; pass --browser")?,
@@ -378,7 +370,7 @@ pub async fn open(p: &Profile, opts: Option<&ArgMatches>, tab: &mut String) -> R
     };
     if !restart {
         start(p, &l, false).await?;
-        if opts.is_none() {
+        if implicit {
             eprintln!("opened {name}")
         }
         return Ok(());
@@ -423,7 +415,7 @@ pub async fn open(p: &Profile, opts: Option<&ArgMatches>, tab: &mut String) -> R
             )
         })
         .count();
-    if used > 0 && !flag("restart") {
+    if used > 0 && !opts.restart {
         let what = format!(
             "{name} is open, but it has to restart to record traffic. Its {used} tab{} will open again, but unsaved changes may be lost.",
             if used == 1 { "" } else { "s" }

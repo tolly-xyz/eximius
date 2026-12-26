@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use futures_util::{Stream, StreamExt};
+use serde::Deserialize;
 use serde_json::Value;
 use std::io::{self, Write};
 use zatypota_api::Plugin;
@@ -122,27 +123,69 @@ pub fn describe(p: &Profile, list: &[Plugin], name: Option<&str>) -> Result<()> 
     }
     Ok(())
 }
-pub fn network(v: &Value, id: Option<&str>, after: Option<u64>) -> Result<()> {
+pub async fn bytes(stream: zatypota_client::ByteStream, file: Option<&str>) -> Result<()> {
+    let mut bytes = vec![];
+    let mut data = stream.into_inner();
+    while let Some(piece) = data.next().await {
+        bytes.extend_from_slice(&piece?)
+    }
+    if let Some(file) = file {
+        std::fs::write(file, bytes)?;
+        println!("{file}");
+        Ok(())
+    } else {
+        line(&bytes)
+    }
+}
+
+#[derive(Deserialize)]
+struct Body {
+    body: Option<String>,
+    missing: Option<String>,
+    #[serde(default)]
+    base64: bool,
+}
+
+#[derive(Deserialize)]
+struct Listing {
+    entries: Vec<Entry>,
+    missing: u64,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    id: u64,
+    r#type: String,
+    url: String,
+    size: u64,
+    method: Option<String>,
+    status: Option<i32>,
+    direction: Option<String>,
+    event: Option<String>,
+    missing: Option<String>,
+    preview: Option<String>,
+    #[serde(default)]
+    binary: bool,
+}
+
+pub fn network(value: Value, id: Option<u32>, after: Option<u64>) -> Result<()> {
     if let Some(id) = id {
-        if let Some(why) = v["missing"].as_str() {
+        let response: Body = serde_json::from_value(value)?;
+        if let Some(why) = response.missing {
             bail!("{why}")
         }
-        let body = v["body"]
-            .as_str()
-            .with_context(|| format!("{id} has no body"))?;
-        if v["base64"] == true {
+        let body = response.body.with_context(|| format!("{id} has no body"))?;
+        if response.base64 {
             io::stdout().write_all(&BASE64_STANDARD.decode(body)?)?;
         } else {
             line(body.as_bytes())?
         }
         return Ok(());
     }
-    let mut rows = v["entries"]
-        .as_array()
-        .context("missing entries")?
-        .as_slice();
-    if v["missing"].as_u64().unwrap_or(0) > 0 {
-        println!("({} had to make room for newer ones)", v["missing"])
+    let listing: Listing = serde_json::from_value(value)?;
+    let mut rows = listing.entries.as_slice();
+    if listing.missing > 0 {
+        println!("({} had to make room for newer ones)", listing.missing)
     }
     if after.is_none() && rows.len() > 50 {
         println!("({} older; --after 0 shows them)", rows.len() - 50);
@@ -152,27 +195,26 @@ pub fn network(v: &Value, id: Option<&str>, after: Option<u64>) -> Result<()> {
         println!("nothing yet")
     }
     for row in rows {
-        let s = |k: &str| row[k].as_str().unwrap_or_default();
-        print!("{}  {}  ", row["id"], s("type"));
-        if row["direction"].is_string() {
-            print!("{}  ", s("direction"))
+        print!("{}  {}  ", row.id, row.r#type);
+        if let Some(direction) = &row.direction {
+            print!("{direction}  ")
         } else {
-            print!("{} {}  ", s("method"), row["status"])
+            print!(
+                "{} {}  ",
+                row.method.as_deref().unwrap_or_default(),
+                row.status.map_or_else(|| "null".into(), |s| s.to_string())
+            )
         }
-        print!("{}  {} B  ", s("url"), row["size"]);
-        if row["event"].is_string() {
-            print!("{}: ", s("event"))
+        print!("{}  {} B  ", row.url, row.size);
+        if let Some(event) = &row.event {
+            print!("{event}: ")
         }
-        println!(
-            "{}",
-            if row["missing"].is_string() {
-                s("missing")
-            } else if row["binary"] == true {
-                "(binary)"
-            } else {
-                s("preview")
-            }
-        );
+        let preview = if row.binary {
+            "(binary)"
+        } else {
+            row.preview.as_deref().unwrap_or_default()
+        };
+        println!("{}", row.missing.as_deref().unwrap_or(preview));
     }
     Ok(())
 }

@@ -24,3 +24,22 @@ fn help_and_skill_include_the_full_open_command() {
     assert!(skill.contains(help.trim()));
     assert!(skill.trim_end().ends_with("```"));
 }
+
+#[test]
+fn invalid_network_options_fail_before_launching() {
+    for args in [
+        &["start", "--after", "5"][..],
+        &["follow", "--after", "5"],
+        &["stop", "extra"],
+        &["show", "--type", "fetch"],
+        &["show", "--after", "oops"],
+        &["show", "-1"],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_zaty"))
+            .arg("network")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{args:?}");
+    }
+}

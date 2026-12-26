@@ -103,7 +103,10 @@ async function peer() {
             reply({});
             break;
           case "start":
-            if (msg.tab === "4") assert.equal(current, false);
+            if (msg.tab === "4") {
+              assert.equal(current, false);
+              assert.deepEqual(msg.command.args, {match:"foo", types:["fetch","websocket"]});
+            }
             else assert.ok(msg.tab === "current" && current);
             reply({});
             break;
@@ -164,7 +167,7 @@ async function test() {
       if (!synced) await new Promise(resolve => setTimeout(resolve,50));
     }
     assert.ok(synced,"native host did not observe the NetLog marker");
-    await run("network", "start", "--tab", "4");
+    await run("network", "start", "foo", "--type=fetch,websocket", "--tab", "4");
     await run("network", "start");
     await run("network", "start"); // reuse the current tab
     await run("close-tab");

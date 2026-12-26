@@ -4,7 +4,7 @@ use crate::{Error, Result, traffic::Traffic};
 use axum::{body::Body, http::StatusCode, response::Response};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
@@ -17,6 +17,11 @@ use std::{
 use tokio::sync::mpsc;
 
 #[derive(Deserialize)]
+struct TrafficMessage {
+    traffic: crate::traffic::Order,
+}
+
+#[derive(Deserialize)]
 struct Reply {
     id: u32,
     status: u16,
@@ -27,6 +32,7 @@ struct Reply {
     #[serde(default)]
     more: bool,
 }
+
 type Pending = Arc<Mutex<HashMap<u32, mpsc::Sender<Reply>>>>;
 pub type Writer = mpsc::Sender<Vec<u8>>;
 pub struct Bridge {
@@ -34,6 +40,7 @@ pub struct Bridge {
     pending: Pending,
     seq: AtomicU32,
 }
+
 struct Call {
     id: u32,
     pending: Pending,
@@ -41,6 +48,7 @@ struct Call {
     rx: mpsc::Receiver<Reply>,
     done: bool,
 }
+
 impl Drop for Call {
     fn drop(&mut self) {
         self.pending.lock().unwrap().remove(&self.id);
@@ -53,11 +61,13 @@ impl Drop for Call {
         }
     }
 }
+
 fn write(out: &mut impl Write, msg: &[u8]) -> io::Result<()> {
     out.write_all(&(msg.len() as u32).to_ne_bytes())?;
     out.write_all(msg)?;
     out.flush()
 }
+
 fn write_loop(mut rx: mpsc::Receiver<Vec<u8>>) -> io::Result<()> {
     let mut out = io::stdout().lock();
     while let Some(msg) = rx.blocking_recv() {
@@ -65,6 +75,7 @@ fn write_loop(mut rx: mpsc::Receiver<Vec<u8>>) -> io::Result<()> {
     }
     Ok(())
 }
+
 fn read_loop(pending: Pending, traffic: Option<Traffic>) -> anyhow::Result<()> {
     let mut input = io::stdin().lock();
     loop {
@@ -79,15 +90,15 @@ fn read_loop(pending: Pending, traffic: Option<Traffic>) -> anyhow::Result<()> {
                 let _ = tx.try_send(reply);
             }
         } else if let Some(t) = &traffic
-            && let Ok(mut v) = serde_json::from_slice::<Value>(&buf)
-            && v["traffic"].is_object()
+            && let Ok(message) = serde_json::from_slice::<TrafficMessage>(&buf)
         {
-            t.order(v["traffic"].take());
+            t.order(message.traffic);
         } else {
             eprintln!("ignoring invalid native message ({len} bytes)");
         }
     }
 }
+
 impl Bridge {
     pub fn start(
         port: u16,
@@ -127,6 +138,7 @@ impl Bridge {
             push,
         ))
     }
+
     pub async fn send(&self, mut req: zatypota_api::Request) -> Result<Response> {
         let id = self.seq.fetch_add(1, Ordering::Relaxed);
         req.id = id;
@@ -173,6 +185,7 @@ impl Bridge {
             .body(body)?)
     }
 }
+
 fn parts(mut call: Call) -> impl futures_util::Stream<Item = io::Result<String>> {
     async_stream::try_stream! {
         loop {

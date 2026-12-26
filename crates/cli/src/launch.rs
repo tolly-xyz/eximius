@@ -25,6 +25,7 @@ const POLL: Duration = Duration::from_millis(50);
 pub fn client(p: &Profile) -> Result<Client> {
     Ok(Client::local(p.launch()?.port, &p.token()?)?)
 }
+
 pub async fn status(p: &Profile) -> Option<Status> {
     let c = client(p).ok()?;
     let s = timeout(Duration::from_secs(1), c.status(None))
@@ -34,11 +35,13 @@ pub async fn status(p: &Profile) -> Option<Status> {
         .into_inner();
     (s.name == "zatypota" && s.browser_pid > 1).then_some(s)
 }
+
 fn browser_running(dir: &Path) -> bool {
     fs::read_link(dir.join("SingletonSocket"))
         .and_then(UnixStream::connect)
         .is_ok()
 }
+
 pub async fn close(p: &Profile) -> Result<()> {
     let s = status(p)
         .await
@@ -58,6 +61,7 @@ pub async fn close(p: &Profile) -> Result<()> {
     }
     bail!("the browser hasn't quit after 10 seconds")
 }
+
 fn browser() -> Option<String> {
     for dir in env::split_paths(&env::var_os("PATH")?) {
         for exe in ["chromium", "chromium-browser"] {
@@ -70,6 +74,7 @@ fn browser() -> Option<String> {
     let mac = "/Applications/Chromium.app/Contents/MacOS/Chromium";
     Path::new(mac).is_file().then(|| mac.into())
 }
+
 fn unpack(p: &Profile, l: &Launch) -> Result<PathBuf> {
     let ext = p.dir.join("extension");
     if ext.try_exists()? {
@@ -134,6 +139,7 @@ fn unpack(p: &Profile, l: &Launch) -> Result<PathBuf> {
     )?;
     Ok(ext)
 }
+
 pub fn profiles() -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::from([String::from("default")]);
     for base in [
@@ -155,6 +161,7 @@ pub fn profiles() -> Result<BTreeSet<String>> {
     }
     Ok(names)
 }
+
 fn port(p: &Profile, explicit: Option<u16>) -> Result<u16> {
     if let Some(port) = explicit {
         ensure!(port != 0, "invalid port");
@@ -185,6 +192,7 @@ fn port(p: &Profile, explicit: Option<u16>) -> Result<u16> {
     atomic(&path, format!("{n}\n"))?;
     Ok(n)
 }
+
 fn prepare_pipe(p: &Profile) -> Result<File> {
     let dir = p.dir.join("traffic");
     fs::create_dir_all(&dir)?;
@@ -197,6 +205,7 @@ fn prepare_pipe(p: &Profile) -> Result<File> {
     )?;
     Ok(File::options().read(true).write(true).open(pipe)?)
 }
+
 async fn start(p: &Profile, l: &Launch, restore: bool) -> Result<()> {
     ensure!(
         !browser_running(&l.user_data_dir),
@@ -290,6 +299,7 @@ async fn start(p: &Profile, l: &Launch, restore: bool) -> Result<()> {
     let _ = child.wait();
     bail!("the extension didn't connect; see `zaty logs {}`", p.name)
 }
+
 pub async fn open(p: &Profile, opts: Option<&OpenOptions>, tab: &mut String) -> Result<()> {
     fs::DirBuilder::new()
         .recursive(true)

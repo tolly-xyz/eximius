@@ -16,6 +16,7 @@ pub struct Config {
     pub server: Server,
     pub extension: Extension,
 }
+
 #[derive(Serialize, Deserialize, Default, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct Browser {
@@ -24,11 +25,13 @@ pub struct Browser {
     pub headless: bool,
     pub flags: Vec<String>,
 }
+
 #[derive(Serialize, Deserialize, Default, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct Server {
     pub port: Option<u16>,
 }
+
 #[derive(Serialize, Deserialize, Default, Debug)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
@@ -78,17 +81,20 @@ pub fn parse_config(bytes: &[u8]) -> Result<Config> {
     }
     Ok(serde_json::from_value(Value::Object(std::mem::take(v)))?)
 }
+
 pub fn atomic(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     tmp.write_all(bytes.as_ref())?;
     tmp.persist(path)?;
     Ok(())
 }
+
 pub fn random() -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
+
 pub fn secret(path: &Path) -> Result<String> {
     let key = fs::read_to_string(path)?.trim().to_string();
     ensure!(
@@ -98,6 +104,7 @@ pub fn secret(path: &Path) -> Result<String> {
     );
     Ok(key)
 }
+
 pub fn root(key: &str, default: &str) -> Result<PathBuf> {
     let dir = match env::var_os(key).filter(|s| !s.is_empty()) {
         Some(d) => PathBuf::from(d),
@@ -105,12 +112,14 @@ pub fn root(key: &str, default: &str) -> Result<PathBuf> {
     };
     Ok(std::path::absolute(dir)?.join("zatypota"))
 }
+
 pub struct Profile {
     pub name: String,
     pub dir: PathBuf,
     pub config: PathBuf,
     pub plugins: PathBuf,
 }
+
 impl Profile {
     pub fn new(name: &str) -> Result<Self> {
         ensure!(plugins::valid(name), "invalid profile name {name}");
@@ -124,6 +133,7 @@ impl Profile {
             plugins: config.join("plugins"),
         })
     }
+
     pub fn settings(&self) -> Result<Config> {
         if !self.config.try_exists()? {
             return Ok(Config::default());
@@ -131,15 +141,18 @@ impl Profile {
         parse_config(&fs::read(&self.config)?)
             .with_context(|| format!("invalid config {}", self.config.display()))
     }
+
     pub fn launch(&self) -> Result<Launch> {
         Ok(serde_json::from_slice(&fs::read(
             self.dir.join("launch.json"),
         )?)?)
     }
+
     pub fn token(&self) -> Result<String> {
         secret(&self.dir.join("token"))
     }
 }
+
 #[test]
 fn profile_formats() {
     let c = parse_config(

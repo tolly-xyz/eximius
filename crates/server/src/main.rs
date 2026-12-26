@@ -21,6 +21,7 @@ struct App {
     bridge: bridge::Bridge,
     push: Option<traffic::Push>,
 }
+
 #[derive(Debug)]
 struct Error(StatusCode, String);
 type Result<T> = std::result::Result<T, Error>;
@@ -32,11 +33,13 @@ impl Error {
         )
     }
 }
+
 impl<E: Into<anyhow::Error>> From<E> for Error {
     fn from(e: E) -> Self {
         Self(StatusCode::BAD_REQUEST, e.into().to_string())
     }
 }
+
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         (
@@ -46,6 +49,7 @@ impl IntoResponse for Error {
             .into_response()
     }
 }
+
 fn authorized(req: &Request<Incoming>, token: &str) -> io::Result<bool> {
     let h = req.headers();
     let local = h
@@ -68,6 +72,7 @@ fn authorized(req: &Request<Incoming>, token: &str) -> io::Result<bool> {
                 && bool::from(token.as_bytes().ct_eq(key.as_bytes()))
         }))
 }
+
 async fn handle(app: &App, req: Request<Incoming>) -> Result<Response> {
     let (parts, body) = req.into_parts();
     let method = parts.method.as_str();
@@ -105,6 +110,7 @@ async fn handle(app: &App, req: Request<Incoming>) -> Result<Response> {
     );
     Ok(res)
 }
+
 async fn serve(app: Arc<App>, req: Request<Incoming>) -> io::Result<Response> {
     if let Some(push) = &app.push
         && push.path == req.uri().path()
@@ -123,6 +129,7 @@ async fn serve(app: Arc<App>, req: Request<Incoming>) -> io::Result<Response> {
         .await
         .unwrap_or_else(IntoResponse::into_response))
 }
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     let dir = std::env::var_os("ZATY_PROFILE_DIR").map(PathBuf::from);
@@ -135,6 +142,7 @@ async fn main() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
 async fn host(dir: Option<PathBuf>) -> anyhow::Result<()> {
     let dir = dir.context("this browser wasn't started with zaty open")?;
     let launch: Launch = serde_json::from_slice(

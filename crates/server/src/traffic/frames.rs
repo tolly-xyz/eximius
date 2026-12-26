@@ -12,12 +12,14 @@ pub struct Reader {
     decoder: Option<Decompress>,
     pub closed: bool,
 }
+
 pub struct Message {
     pub sent: bool,
     pub text: bool,
     pub data: Vec<u8>,
     pub event: Option<String>,
 }
+
 impl Reader {
     pub fn feed(&mut self, sent: bool, data: &[u8]) -> Result<Vec<Message>> {
         ensure!(
@@ -124,6 +126,7 @@ impl Reader {
         Ok(messages)
     }
 }
+
 #[derive(Default)]
 pub struct Http2 {
     pub streams: std::collections::HashMap<u32, i64>,
@@ -131,11 +134,13 @@ pub struct Http2 {
     preface: bool,
     server_settings: bool,
 }
+
 pub struct Frame {
     pub id: i64,
     pub bytes: Vec<u8>,
     pub end: bool,
 }
+
 impl Http2 {
     pub fn feed(&mut self, sent: bool, bytes: &[u8]) -> Result<Vec<Frame>> {
         let buf = &mut self.pending[sent as usize];
@@ -197,6 +202,7 @@ impl Http2 {
         Ok(frames)
     }
 }
+
 pub fn events(buf: &mut Vec<u8>) -> Vec<Message> {
     let mut at = 0;
     let mut out = vec![];
@@ -241,6 +247,7 @@ pub fn events(buf: &mut Vec<u8>) -> Vec<Message> {
     buf.drain(..at);
     out
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +261,7 @@ mod tests {
         assert_eq!(msgs[0].data, [0, 255]);
         assert!(!msgs[0].text);
     }
+
     #[test]
     fn compressed() {
         let mut r = Reader::default();
@@ -262,6 +270,7 @@ mod tests {
             .unwrap();
         assert_eq!(m[0].data, b"Hello");
     }
+
     #[test]
     fn sse() {
         let mut b = b": comment\r\nevent: tick\r\ndata: 1\r\ndata: 2\r\n\r\ndata: 3".to_vec();
@@ -270,6 +279,7 @@ mod tests {
         assert_eq!(msg[0].data, b"1\n2");
         assert_eq!(b, b"data: 3");
     }
+
     #[test]
     fn only_keep_sessions_advertising_extended_connect() {
         let mut h = Http2::default();
@@ -280,6 +290,7 @@ mod tests {
         h.feed(false, &[0, 0, 0, 1]).unwrap();
         h.feed(false, &empty_settings).unwrap();
     }
+
     #[test]
     fn multiplexed() {
         let mut h = Http2::default();

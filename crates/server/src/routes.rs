@@ -15,9 +15,11 @@ impl Query {
                 .collect(),
         )
     }
+
     fn get(&self, k: &str) -> Option<String> {
         self.0.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
     }
+
     pub fn timeout(&self) -> Result<u32> {
         self.get("timeout").map_or(Ok(30000), |s| {
             s.parse()
@@ -32,6 +34,7 @@ impl Query {
         })
     }
 }
+
 fn validate_filter(f: &Filter) -> anyhow::Result<()> {
     const TYPES: &str =
         "document, stylesheet, image, media, font, script, fetch, websocket, eventsource, other";
@@ -49,6 +52,7 @@ fn validate_filter(f: &Filter) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
 fn validate(c: &Command) -> anyhow::Result<()> {
     use Command::*;
     match c {
@@ -101,10 +105,12 @@ fn validate(c: &Command) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
 fn valid_tab(id: &str) -> bool {
     id == "current"
         || (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<u32>().is_ok())
 }
+
 fn plugin(app: &App, name: &str, action: &str, args: Value, q: &Query) -> Result<Command> {
     for key in ["tab", "current"] {
         if let Some(id) = q.get(key)
@@ -156,6 +162,7 @@ fn plugin(app: &App, name: &str, action: &str, args: Value, q: &Query) -> Result
         logs: q.get("log").is_some(),
     })))
 }
+
 pub fn parse(
     app: &App,
     method: &str,

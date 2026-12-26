@@ -7,7 +7,8 @@ use axum::{body::Body, response::Response};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use frames::{Http2, Message, Reader};
 use rustix::fs::{Mode, OFlags, fcntl_setfl, open};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -30,6 +31,7 @@ pub struct Push {
     active: Arc<AtomicBool>,
     wake: Arc<tokio::sync::Notify>,
 }
+
 impl Push {
     /// NetLog buffers events. Send a numbered marker and enough subsequent
     /// chunks for Chromium to flush it. Only run when a client needs progress.
@@ -55,6 +57,7 @@ impl Push {
             .unwrap()
     }
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum Event {
@@ -75,15 +78,69 @@ enum Event {
     #[serde(other)]
     Ignored,
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Order {
+    Sync(u64),
+    Mode { recording: bool, following: bool },
+    Want { id: u64, on: bool },
+    Claim(Claim),
+}
+
+#[derive(Deserialize)]
+pub struct Claim {
+    id: u64,
+    url: String,
+    method: String,
+    status: i64,
+    headers: Vec<(String, String)>,
+    #[serde(default)]
+    cached: bool,
+    wanted: bool,
+    #[serde(default)]
+    after: u64,
+}
+
+#[derive(Deserialize)]
+struct Source {
+    id: i64,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Params {
+    url: String,
+    method: String,
+    headers: Vec<String>,
+    source_dependency: Option<Source>,
+    stream_id: Option<u32>,
+    net_error: Option<i64>,
+    bytes: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LogEvent {
+    #[serde(default)]
+    r#type: u64,
+    #[serde(default)]
+    phase: u64,
+    source: Source,
+    #[serde(default)]
+    params: Params,
+}
+
 enum Input {
-    Order(Value),
-    Event(Event, Value),
+    Order(Order),
+    Event(Event, LogEvent),
     Ended,
 }
+
 pub struct Traffic {
     pub push: Push,
     tx: SyncSender<Input>,
 }
+
 impl Traffic {
     pub fn start(dir: &Path, out: Writer) -> Result<Self> {
         let pipe = dir.join("traffic-log");
@@ -125,10 +182,12 @@ impl Traffic {
         });
         Ok(Self { tx, push })
     }
-    pub fn order(&self, o: Value) {
-        let _ = self.tx.send(Input::Order(o));
+
+    pub fn order(&self, order: Order) {
+        let _ = self.tx.send(Input::Order(order));
     }
 }
+
 fn event_names(raw: &str) -> Result<HashMap<u64, Event>> {
     #[derive(serde::Deserialize)]
     struct Constants {
@@ -136,7 +195,6 @@ fn event_names(raw: &str) -> Result<HashMap<u64, Event>> {
         types: HashMap<Event, u64>,
     }
     // Read just the constants object. The events array can start on either line.
-    use serde::Deserialize;
     let header = Constants::deserialize(&mut serde_json::Deserializer::from_str(raw))?;
     Ok(header
         .types
@@ -145,6 +203,7 @@ fn event_names(raw: &str) -> Result<HashMap<u64, Event>> {
         .map(|(name, id)| (id, name))
         .collect())
 }
+
 fn parse_event(raw: &str, names: &HashMap<u64, Event>) -> Option<Input> {
     // Chromium normally writes the numeric event type last. Skip irrelevant
     // events before allocating their params. Fall back for reordered fields.
@@ -154,10 +213,11 @@ fn parse_event(raw: &str, names: &HashMap<u64, Event>) -> Option<Input> {
     {
         return None;
     }
-    let e: Value = serde_json::from_str(raw).ok()?;
-    let name = names.get(&e["type"].as_u64()?)?;
+    let e: LogEvent = serde_json::from_str(raw).ok()?;
+    let name = names.get(&e.r#type)?;
     Some(Input::Event(*name, e))
 }
+
 fn read(file: File, path: &Path, tx: &SyncSender<Input>) -> Result<()> {
     let mut names: HashMap<u64, Event> = fs::read(path)
         .ok()
@@ -186,13 +246,52 @@ fn read(file: File, path: &Path, tx: &SyncSender<Input>) -> Result<()> {
     }
     Ok(())
 }
-fn send(out: &Writer, msg: Value) {
-    let bytes = json!({"traffic":msg}).to_string().into_bytes();
+
+#[derive(Serialize)]
+struct Synced {
+    synced: u64,
+    line: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    problem: Option<&'static str>,
+}
+
+#[derive(Default, Serialize)]
+struct News<'a> {
+    of: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    began: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direction: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    missing: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lost: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<Cow<'a, str>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    base64: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    more: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    done: bool,
+}
+
+fn send(out: &Writer, traffic: impl Serialize) {
+    #[derive(Serialize)]
+    struct Envelope<T> {
+        traffic: T,
+    }
+
+    let bytes = serde_json::to_vec(&Envelope { traffic }).expect("serializable traffic message");
     if bytes.len() <= 1024 * 1024 {
         let _ = out.blocking_send(bytes);
     }
 }
-fn body(out: &Writer, mut meta: Value, mut bytes: &[u8], text: bool) {
+
+fn body<'a>(out: &Writer, mut meta: News<'a>, mut bytes: &'a [u8], text: bool) {
+    let done = meta.done;
     let plain = text && std::str::from_utf8(bytes).is_ok();
     loop {
         let mut n = bytes.len().min(PART);
@@ -202,23 +301,22 @@ fn body(out: &Writer, mut meta: Value, mut bytes: &[u8], text: bool) {
             }
         }
         let (chunk, rest) = bytes.split_at(n);
-        if plain {
-            meta["body"] = json!(std::str::from_utf8(chunk).unwrap())
+        meta.body = Some(if plain {
+            Cow::Borrowed(std::str::from_utf8(chunk).unwrap())
         } else {
-            meta["body"] = json!(BASE64_STANDARD.encode(chunk));
-            meta["base64"] = json!(true)
-        }
-        if rest.is_empty() {
-            send(out, meta);
+            Cow::Owned(BASE64_STANDARD.encode(chunk))
+        });
+        meta.base64 = !plain;
+        meta.more = !rest.is_empty();
+        meta.done = done && !meta.more;
+        send(out, &meta);
+        if !meta.more {
             break;
         }
-        let mut part = meta.clone();
-        part["more"] = json!(true);
-        part.as_object_mut().unwrap().remove("done");
-        send(out, part);
         bytes = rest;
     }
 }
+
 #[derive(Default)]
 struct Job {
     url: String,
@@ -240,6 +338,7 @@ struct Job {
     readers: [Reader; 2],
     lost: Option<&'static str>,
 }
+
 impl Job {
     fn header(&self, k: &str) -> Option<&str> {
         self.headers
@@ -247,39 +346,42 @@ impl Job {
             .find(|(n, _)| n.eq_ignore_ascii_case(k))
             .map(|(_, v)| v.as_str())
     }
-    fn score(&self, c: &Value, settle: bool) -> Option<usize> {
+
+    fn score(&self, claim: &Claim, settle: bool) -> Option<usize> {
         if self.started == 0
             || self.claim.is_some()
-            || self.began <= c["after"].as_u64().unwrap_or(0)
-            || self.url != without_hash(&c["url"])
-            || self.method != c["method"]
+            || self.began <= claim.after
+            || self.url != without_hash(&claim.url)
+            || self.method != claim.method
         {
             return None;
         }
-        let headers = c["headers"].as_array()?;
-        let found = headers
+        let found = claim
+            .headers
             .iter()
-            .filter(|h| {
-                self.headers.iter().any(|(n, v)| {
-                    n.eq_ignore_ascii_case(h[0].as_str().unwrap_or(""))
-                        && v == h[1].as_str().unwrap_or("").trim()
-                })
+            .filter(|(key, value)| {
+                self.headers
+                    .iter()
+                    .any(|(name, actual)| name.eq_ignore_ascii_case(key) && actual == value.trim())
             })
             .count();
-        let exact = if c["cached"] == true {
+        let exact = if claim.cached {
             matches!(self.status, 0 | 304)
         } else {
-            c["status"] == self.status && found == headers.len()
+            u64::try_from(claim.status) == Ok(self.status) && found == claim.headers.len()
         };
         (settle || exact).then_some(found)
     }
+
     fn message(&mut self, out: &Writer, m: Message) {
         if let Some(id) = self.claim {
             if self.wanted {
-                let mut meta = json!({"of":id,"direction":if m.sent{"sent"}else{"received"}});
-                if let Some(event) = m.event {
-                    meta["event"] = json!(event);
-                }
+                let meta = News {
+                    of: id,
+                    direction: Some(if m.sent { "sent" } else { "received" }),
+                    event: m.event.as_deref(),
+                    ..Default::default()
+                };
                 body(out, meta, &m.data, m.text)
             }
         } else if self.early_size + m.data.len() + 64 <= LIMIT {
@@ -287,6 +389,7 @@ impl Job {
             self.early.push(m)
         }
     }
+
     fn bytes(&mut self, out: &Writer, bytes: &[u8]) {
         if self.too_big || self.ws {
             return;
@@ -303,6 +406,7 @@ impl Job {
             }
         }
     }
+
     fn socket(&mut self, out: &Writer, sent: bool, bytes: &[u8]) {
         if self.lost.is_some() {
             return;
@@ -322,26 +426,45 @@ impl Job {
             self.ended = Some(Instant::now())
         }
     }
+
     fn finish(self, out: &Writer) {
         let Some(id) = self.claim else { return };
-        let meta = json!({"of":id,"began":self.began,"done":true});
+        let meta = News {
+            of: id,
+            began: Some(self.began),
+            done: true,
+            ..Default::default()
+        };
         if let Some(reason) = self.lost {
-            send(out, json!({"of":id,"lost":reason,"done":true}))
+            send(
+                out,
+                News {
+                    of: id,
+                    lost: Some(reason),
+                    done: true,
+                    ..Default::default()
+                },
+            )
         } else if self.cancelled || self.sse || self.ws {
             send(out, meta)
         } else if self.too_big {
             send(
                 out,
-                json!({"of":id,"began":self.began,"missing":"the body was too big to keep","done":true}),
+                News {
+                    missing: Some("the body was too big to keep"),
+                    ..meta
+                },
             )
         } else {
             body(out, meta, &self.data, true)
         }
     }
 }
-fn without_hash(v: &Value) -> &str {
-    v.as_str().unwrap_or("").split('#').next().unwrap()
+
+fn without_hash(url: &str) -> &str {
+    url.split_once('#').map_or(url, |(base, _)| base)
 }
+
 #[derive(Default)]
 struct Socket {
     secure: bool,
@@ -351,6 +474,7 @@ struct Socket {
     early: [Vec<u8>; 2],
     h2: Option<Http2>,
 }
+
 struct Log {
     push: Push,
     out: Writer,
@@ -359,11 +483,12 @@ struct Log {
     recording: bool,
     following: bool,
     jobs: HashMap<i64, Job>,
-    claims: Vec<(u64, Value)>,
+    claims: Vec<(u64, Claim)>,
     syncs: Vec<(u64, u64)>,
     sockets: HashMap<i64, Socket>,
     sessions: HashMap<i64, i64>,
 }
+
 impl Log {
     fn new(out: Writer, push: Push) -> Self {
         Self {
@@ -380,6 +505,7 @@ impl Log {
             sessions: HashMap::new(),
         }
     }
+
     fn wake(&self) {
         let needed = !self.syncs.is_empty()
             || self.following && (!self.claims.is_empty() || self.jobs.values().any(|j| j.wanted));
@@ -387,12 +513,20 @@ impl Log {
             self.push.wake.notify_one()
         }
     }
+
     fn failed_sync(&self, id: u64) {
         send(
             &self.out,
-            json!({"synced":id,"line":self.line,"problem":"the browser stopped writing its traffic log. Run `zaty open --network --restart` to resume recording"}),
+            Synced {
+                synced: id,
+                line: self.line,
+                problem: Some(
+                    "the browser stopped writing its traffic log. Run `zaty open --network --restart` to resume recording",
+                ),
+            },
         );
     }
+
     fn ended(&mut self) {
         self.ended = true;
         self.following = false;
@@ -404,54 +538,59 @@ impl Log {
         self.sockets.clear();
         self.sessions.clear();
     }
-    fn order(&mut self, o: Value) {
+
+    fn order(&mut self, order: Order) {
         if self.ended {
-            if let Some(id) = o["sync"].as_u64() {
+            if let Order::Sync(id) = order {
                 self.failed_sync(id);
             }
             return;
         }
         let next = self.push.mark.load(SeqCst) + 1;
-        if let Some(sync) = o["sync"].as_u64() {
-            self.syncs.push((next, sync))
-        }
-        if let Some(recording) = o["mode"]["recording"].as_bool() {
-            self.recording = recording;
-            self.following = o["mode"]["following"] == true;
-            if !recording {
-                self.jobs.retain(|_, j| {
-                    j.started == 0
-                        || j.claim.is_some()
-                        || j.ws
-                        || j.sse
-                        || j.url.ends_with(&self.push.path)
-                })
-            }
-        }
-        if let Some(id) = o["want"]["id"].as_u64() {
-            for j in self.jobs.values_mut().filter(|j| j.claim == Some(id)) {
-                j.wanted = o["want"]["on"] == true
-            }
-            for (_, c) in &mut self.claims {
-                if c["id"] == id {
-                    c["wanted"] = o["want"]["on"].clone()
+        match order {
+            Order::Sync(id) => self.syncs.push((next, id)),
+            Order::Mode {
+                recording,
+                following,
+            } => {
+                self.recording = recording;
+                self.following = following;
+                if !recording {
+                    self.jobs.retain(|_, job| {
+                        job.started == 0
+                            || job.claim.is_some()
+                            || job.ws
+                            || job.sse
+                            || job.url.ends_with(&self.push.path)
+                    })
                 }
             }
-        }
-        if o["claim"].is_object() {
-            self.claims.push((next, o["claim"].clone()));
-            self.settle(0);
+            Order::Want { id, on } => {
+                for job in self.jobs.values_mut().filter(|job| job.claim == Some(id)) {
+                    job.wanted = on;
+                }
+                for (_, claim) in &mut self.claims {
+                    if claim.id == id {
+                        claim.wanted = on;
+                    }
+                }
+            }
+            Order::Claim(claim) => {
+                self.claims.push((next, claim));
+                self.settle(0);
+            }
         }
     }
+
     fn settle(&mut self, mark: u64) {
         let mut pending = vec![];
-        for (deadline, c) in self.claims.drain(..) {
+        for (deadline, claim) in self.claims.drain(..) {
             let best = self
                 .jobs
                 .iter()
                 .filter_map(|(id, j)| {
                     Some((
-                        j.score(&c, mark >= deadline)?,
+                        j.score(&claim, mark >= deadline)?,
                         std::cmp::Reverse(j.started),
                         *id,
                     ))
@@ -459,8 +598,8 @@ impl Log {
                 .max();
             if let Some((_, _, id)) = best {
                 let j = self.jobs.get_mut(&id).unwrap();
-                j.claim = c["id"].as_u64();
-                j.wanted = c["wanted"] == true;
+                j.claim = Some(claim.id);
+                j.wanted = claim.wanted;
                 for msg in std::mem::take(&mut j.early) {
                     j.message(&self.out, msg)
                 }
@@ -470,10 +609,15 @@ impl Log {
             } else if mark >= deadline {
                 send(
                     &self.out,
-                    json!({"of":c["id"],"missing":"the browser's log doesn't have the body","done":true}),
+                    News {
+                        of: claim.id,
+                        missing: Some("the browser's log doesn't have the body"),
+                        done: true,
+                        ..Default::default()
+                    },
                 )
             } else {
-                pending.push((deadline, c))
+                pending.push((deadline, claim))
             }
         }
         self.claims = pending;
@@ -481,10 +625,18 @@ impl Log {
             if need > mark {
                 return true;
             }
-            send(&self.out, json!({"synced":id,"line":self.line}));
+            send(
+                &self.out,
+                Synced {
+                    synced: id,
+                    line: self.line,
+                    problem: None,
+                },
+            );
             false
         });
     }
+
     fn end(&mut self, id: i64) {
         if let Some(job) = self.jobs.get_mut(&id) {
             job.ended = Some(Instant::now());
@@ -493,14 +645,13 @@ impl Log {
             }
         }
     }
-    fn event(&mut self, name: Event, e: &Value) {
+
+    fn event(&mut self, name: Event, event: &LogEvent) {
         self.line += 1;
-        let Some(id) = e["source"]["id"].as_i64() else {
-            return;
-        };
-        let p = &e["params"];
-        let phase = e["phase"].as_u64().unwrap_or(0);
-        let dependency = p["source_dependency"]["id"].as_i64();
+        let id = event.source.id;
+        let params = &event.params;
+        let phase = event.phase;
+        let dependency = params.source_dependency.as_ref().map(|source| source.id);
         match name {
             Event::UrlRequestStartJob if phase == 1 => {
                 self.jobs
@@ -509,8 +660,8 @@ impl Log {
                     began: self.line,
                     ..Default::default()
                 });
-                j.url = without_hash(&p["url"]).into();
-                j.method = p["method"].as_str().unwrap_or_default().into();
+                j.url = without_hash(&params.url).into();
+                j.method.clone_from(&params.method);
                 j.status = 0;
                 j.headers.clear();
             }
@@ -518,18 +669,15 @@ impl Log {
                 let Some(j) = self.jobs.get_mut(&id) else {
                     return;
                 };
-                let Some(lines) = p["headers"].as_array() else {
-                    return;
-                };
+                let lines = &params.headers;
                 j.status = lines
                     .first()
-                    .and_then(Value::as_str)
                     .and_then(|s| s.split_whitespace().nth(1)?.parse().ok())
                     .unwrap_or(0);
                 j.headers = lines
                     .iter()
                     .skip(1)
-                    .filter_map(|s| s.as_str()?.split_once(':'))
+                    .filter_map(|s| s.split_once(':'))
                     .map(|(k, v)| (k.into(), v.trim().into()))
                     .collect();
             }
@@ -578,7 +726,7 @@ impl Log {
                 let Some(j) = self.jobs.get_mut(&id) else {
                     return;
                 };
-                let Some(bytes) = decode(p) else { return };
+                let Some(bytes) = decode(params) else { return };
                 if j.url.starts_with("http://127.0.0.1:") && j.url.ends_with(&self.push.path) {
                     if let Some(mark) = String::from_utf8_lossy(&bytes)
                         .lines()
@@ -604,7 +752,7 @@ impl Log {
                     if j.ws {
                         return;
                     }
-                    j.cancelled |= p.get("net_error").is_some();
+                    j.cancelled |= params.net_error.is_some();
                 }
                 self.end(id);
             }
@@ -622,19 +770,17 @@ impl Log {
                 }
             }
             Event::Http2SessionSendHeaders
-                if p["headers"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|h| h == ":protocol: websocket")) =>
+                if params.headers.iter().any(|h| h == ":protocol: websocket") =>
             {
                 if let (Some(stream), Some(request), Some(h2)) = (
-                    p["stream_id"].as_u64(),
+                    params.stream_id,
                     dependency,
                     self.sessions
                         .get(&id)
                         .and_then(|i| self.sockets.get_mut(i))
                         .and_then(|s| s.h2.as_mut()),
                 ) {
-                    h2.streams.insert(stream as u32, request);
+                    h2.streams.insert(stream, request);
                 }
             }
             Event::Http2Session if phase == 2 => {
@@ -648,13 +794,14 @@ impl Log {
             | Event::SslSocketBytesSent
             | Event::SslSocketBytesReceived => {
                 if !self.sockets.contains_key(&id)
-                    && !p["bytes"]
-                        .as_str()
+                    && !params
+                        .bytes
+                        .as_deref()
                         .is_some_and(|s| s.starts_with("SFRUUC8xLjEgMTAx"))
                 {
                     return;
                 }
-                if let Some(bytes) = decode(p) {
+                if let Some(bytes) = decode(params) {
                     self.socket(
                         id,
                         matches!(
@@ -669,6 +816,7 @@ impl Log {
             _ => {}
         }
     }
+
     fn trim(&mut self) {
         let mut size: usize = self
             .jobs
@@ -690,6 +838,7 @@ impl Log {
             j.too_big = true;
         }
     }
+
     fn close(&mut self, id: i64) {
         if let Some(s) = self.sockets.remove(&id) {
             if let Some(request) = s.request {
@@ -703,6 +852,7 @@ impl Log {
             }
         }
     }
+
     fn socket(&mut self, id: i64, secure: bool, sent: bool, bytes: &[u8]) {
         let socket = self.sockets.entry(id).or_insert_with(|| Socket {
             secure,
@@ -763,13 +913,24 @@ impl Log {
         }
     }
 }
-fn decode(p: &Value) -> Option<Vec<u8>> {
-    BASE64_STANDARD.decode(p["bytes"].as_str()?).ok()
+
+fn decode(params: &Params) -> Option<Vec<u8>> {
+    BASE64_STANDARD.decode(params.bytes.as_deref()?).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
+    impl Log {
+        fn test_event(&mut self, name: Event, value: &Value) {
+            self.event(name, &LogEvent::deserialize(value).unwrap());
+        }
+        fn test_order(&mut self, value: Value) {
+            self.order(serde_json::from_value(value).unwrap());
+        }
+    }
+
     const URL: &str = "https://example.test/a";
     fn fixture() -> (Log, tokio::sync::mpsc::Receiver<Vec<u8>>) {
         let (tx, rx) = tokio::sync::mpsc::channel(16);
@@ -780,16 +941,18 @@ mod tests {
                 ..Default::default()
             },
         );
-        log.order(json!({"mode":{"recording":true,"following":false}}));
+        log.test_order(json!({"mode":{"recording":true,"following":false}}));
         (log, rx)
     }
+
     fn next(rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>) -> Value {
         let v: Value = serde_json::from_slice(&rx.try_recv().unwrap()).unwrap();
         v["traffic"].clone()
     }
+
     fn response(log: &mut Log, id: i64, tag: &str) {
         let mut event = |name, params| {
-            log.event(name,&json!({"phase":if name==Event::RequestAlive{2}else{1},"source":{"id":id},"params":params}))
+            log.test_event(name,&json!({"phase":if name==Event::RequestAlive{2}else{1},"source":{"id":id},"params":params}))
         };
         event(Event::UrlRequestStartJob, json!({"url":URL,"method":"GET"}));
         event(
@@ -803,9 +966,11 @@ mod tests {
         );
         event(Event::RequestAlive, json!({}));
     }
+
     fn claim(id: u64, tag: &str, after: u64) -> Value {
         json!({"claim":{"id":id,"url":format!("{URL}#hash"),"method":"GET","status":200,"headers":[["test",tag]],"after":after,"wanted":true}})
     }
+
     #[test]
     fn constants_and_events_are_filtered_with_either_header_layout() {
         let constants = r#"{"logEventTypes":{"URL_REQUEST_START_JOB":1,"SOME_OTHER_EVENT":2,"HTTP2_SESSION_SEND_HEADERS":3,"DNS":4}}"#;
@@ -818,10 +983,10 @@ mod tests {
                     (3, Event::Http2SessionSendHeaders)
                 ])
             );
-            assert!(parse_event(r#"{"source":{"type":1},"type":2}"#, &names).is_none());
+            assert!(parse_event(r#"{"source":{"id":1,"type":1},"type":2}"#, &names).is_none());
             for raw in [
-                r#"{"source":{"type":2},"type":1}"#,
-                r#"{"type":1,"source":{"type":2}}"#,
+                r#"{"source":{"id":1,"type":2},"type":1}"#,
+                r#"{"type":1,"source":{"id":1,"type":2}}"#,
             ] {
                 assert!(matches!(
                     parse_event(raw, &names),
@@ -830,13 +995,14 @@ mod tests {
             }
         }
     }
+
     #[test]
     fn end_of_log_fails_pending_and_future_syncs() {
         let (mut log, mut rx) = fixture();
-        log.order(json!({"sync":5}));
-        log.order(json!({"sync":6}));
+        log.test_order(json!({"sync":5}));
+        log.test_order(json!({"sync":6}));
         log.ended();
-        log.order(json!({"sync":7}));
+        log.test_order(json!({"sync":7}));
         for id in 5..=7 {
             let reply = next(&mut rx);
             assert_eq!(reply["synced"], id);
@@ -844,31 +1010,32 @@ mod tests {
         }
         assert!(log.syncs.is_empty());
     }
+
     #[test]
     fn websocket_needs_a_socket_or_an_extended_connect_stream() {
         for connected in [false, true] {
             let (mut log, mut rx) = fixture();
             let url = "wss://example.test/live";
-            log.event(
+            log.test_event(
                 Event::UrlRequestStartJob,
                 &json!({"phase":1,"source":{"id":9},"params":{"url":url,"method":"GET"}}),
             );
-            log.event(
+            log.test_event(
                 Event::HttpTransactionReadResponseHeaders,
                 &json!({"source":{"id":9},"params":{"headers":["HTTP/2 200 OK"]}}),
             );
             if connected {
-                log.event(
+                log.test_event(
                     Event::Http2SessionInitialized,
                     &json!({"source":{"id":2},"params":{"source_dependency":{"id":7}}}),
                 );
-                log.event(Event::Http2SessionSendHeaders, &json!({"source":{"id":2},"params":{"source_dependency":{"id":9},"stream_id":1,"headers":[":protocol: websocket"]}}));
+                log.test_event(Event::Http2SessionSendHeaders, &json!({"source":{"id":2},"params":{"source_dependency":{"id":9},"stream_id":1,"headers":[":protocol: websocket"]}}));
             }
-            log.event(
+            log.test_event(
                 Event::UrlRequestDelegateResponseStarted,
                 &json!({"phase":1,"source":{"id":9}}),
             );
-            log.order(json!({"claim":{"id":8,"url":url,"method":"GET","status":200,"headers":[],"wanted":true}}));
+            log.test_order(json!({"claim":{"id":8,"url":url,"method":"GET","status":200,"headers":[],"wanted":true}}));
             if connected {
                 assert!(rx.try_recv().is_err());
                 log.close(7);
@@ -879,37 +1046,40 @@ mod tests {
             assert_eq!(reply["lost"].is_string(), !connected);
         }
     }
+
     #[test]
     fn joins_in_both_orders_and_checks_headers() {
         let (mut log, mut rx) = fixture();
         response(&mut log, 1, "first");
-        log.order(claim(11, "second", 0));
+        log.test_order(claim(11, "second", 0));
         assert!(rx.try_recv().is_err());
         response(&mut log, 2, "second");
         assert_eq!(
             next(&mut rx),
             json!({"of":11,"body":"second","began":6,"done":true})
         );
-        log.order(claim(12, "first", 0));
+        log.test_order(claim(12, "first", 0));
         assert_eq!(
             next(&mut rx),
             json!({"of":12,"body":"first","began":1,"done":true})
         );
     }
+
     #[test]
     fn sync_settles_old_claims_before_replying() {
         let (mut log, mut rx) = fixture();
         response(&mut log, 1, "old");
-        log.order(claim(3, "old", 5));
-        log.order(json!({"sync":4}));
-        log.event(Event::UrlRequestStartJob,&json!({"source":{"id":2},"phase":1,"params":{"url":"http://127.0.0.1:42069/push","method":"GET"}}));
-        log.event(
+        log.test_order(claim(3, "old", 5));
+        log.test_order(json!({"sync":4}));
+        log.test_event(Event::UrlRequestStartJob,&json!({"source":{"id":2},"phase":1,"params":{"url":"http://127.0.0.1:42069/push","method":"GET"}}));
+        log.test_event(
             Event::UrlRequestJobFilteredBytesRead,
             &json!({"source":{"id":2},"params":{"bytes":BASE64_STANDARD.encode("1\n")}}),
         );
         assert!(next(&mut rx)["missing"].is_string());
         assert_eq!(next(&mut rx), json!({"synced":4,"line":7}));
     }
+
     #[test]
     fn split_utf8_and_binary_round_trip() {
         let (out, mut rx) = tokio::sync::mpsc::channel(8);
@@ -917,7 +1087,16 @@ mod tests {
             format!("{}🕷", "a".repeat(PART - 1)).into_bytes(),
             vec![255; PART + 1],
         ] {
-            body(&out, json!({"of":1,"done":true}), &data, true);
+            body(
+                &out,
+                News {
+                    of: 1,
+                    done: true,
+                    ..Default::default()
+                },
+                &data,
+                true,
+            );
             let a = next(&mut rx);
             let b = next(&mut rx);
             assert!(a["done"].is_null());

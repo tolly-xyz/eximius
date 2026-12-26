@@ -16,6 +16,7 @@ pub fn line(data: &[u8]) -> Result<()> {
     out.flush()?;
     Ok(())
 }
+
 pub async fn stream(
     records: impl Stream<Item = Result<Value, StreamError>>,
     unwrap: bool,
@@ -42,6 +43,7 @@ pub async fn stream(
     }
     Ok(())
 }
+
 pub fn describe(p: &Profile, list: &[Plugin], name: Option<&str>) -> Result<()> {
     if let Some(name) = name {
         let plugin = list
@@ -123,6 +125,7 @@ pub fn describe(p: &Profile, list: &[Plugin], name: Option<&str>) -> Result<()> 
     }
     Ok(())
 }
+
 pub async fn bytes(stream: zatypota_client::ByteStream, file: Option<&str>) -> Result<()> {
     let mut bytes = vec![];
     let mut data = stream.into_inner();

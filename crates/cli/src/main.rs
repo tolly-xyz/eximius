@@ -25,9 +25,11 @@ fn stdin() -> Result<String> {
     }
     Ok(s)
 }
+
 fn input(s: &str) -> Result<String> {
     if s == "-" { stdin() } else { Ok(s.into()) }
 }
+
 fn print_tab(t: &Tab) -> io::Result<()> {
     let mut out = io::stdout().lock();
     if t.closed {
@@ -44,6 +46,7 @@ fn print_tab(t: &Tab) -> io::Result<()> {
     }
     Ok(())
 }
+
 async fn ensure_running(profile: &Profile) -> Result<()> {
     let name = &profile.name;
     ensure!(
@@ -471,6 +474,7 @@ async fn run() -> Result<()> {
     print_tab(&result)?;
     Ok(())
 }
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     if let Err(e) = run().await {

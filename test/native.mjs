@@ -122,6 +122,30 @@ try {
   assert.deepEqual(first.command, {op:"tabs"});
   reply(first.id, [{id:9, title:"hello", url:"about:blank", current:true}]);
   assert.equal((await tabs).stdout, "* 9  hello  about:blank\n");
+  // Exercise typed CLI arguments all the way through the generated client.
+  for (const [argv, op, args] of [
+    [["back"], "navigate", {to:"back"}],
+    [["click", "-5", "10", "--double", "--right"], "click", {x:-5, y:10, count:2, button:"right"}],
+    [["hover", "e3"], "hover", {target:"e3"}],
+    [["scroll", "-120"], "scroll", {dy:-120}],
+    [["fill", "#q", "term", "--submit"], "type", {target:"#q", text:"term", clear:true, submit:true, secret:false}],
+    [["wait", "--selector", "#spinner", "--gone"], "wait", {selector:"#spinner", gone:true}],
+    [["dialog", "accept", "yes"], "answer", {accept:true, text:"yes"}],
+  ]) {
+    const command = run(...argv);
+    const message = await next();
+    assert.equal(message.command.op, op);
+    assert.deepEqual(message.command.args, args);
+    reply(message.id, {id:9, title:"test", url:"about:blank"});
+    await command;
+  }
+  const image = join(base, "test.jpg");
+  const save = run("screenshot", image);
+  const screenshot = await next();
+  assert.deepEqual(screenshot.command, {op:"screenshot",args:{format:"jpeg"}});
+  post({id:screenshot.id, status:200, type:"image/jpeg", base64:true, body:"AP8="});
+  await save;
+  assert.deepEqual(readFileSync(image), Buffer.from([0,255]));
   const show = run("network", "show", "--after", "0");
   const listing = await next();
   assert.equal(listing.command.args.after, 0);

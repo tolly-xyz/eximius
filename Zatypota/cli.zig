@@ -319,14 +319,13 @@ fn optionKind(command: *const Command, name: []const u8) ?bool {
 }
 
 fn printCommand(out: *Io.Writer, command: *const Command) !void {
-    var buffer: [128]u8 = undefined;
-    var line: Io.Writer = .fixed(&buffer);
-    try line.print("zaty {s} {s}", .{ command.name, command.usage });
+    try out.print("  zaty {s}", .{command.name});
+    if (command.usage.len > 0) try out.print(" {s}", .{command.usage});
     for (command.options) |option| {
         if (std.mem.eql(u8, option, "f") or std.mem.find(u8, command.usage, option) != null) continue;
-        try line.print(" [--{s}{s}]", .{ option, if (std.mem.endsWith(u8, option, "=")) "…" else "" });
+        try out.print(" [--{s}{s}]", .{ option, if (std.mem.endsWith(u8, option, "=")) "…" else "" });
     }
-    try out.print("  {s}\n      {s}\n", .{ std.mem.trimEnd(u8, line.buffered(), " "), command.help });
+    try out.print("\n      {s}\n", .{command.help});
 }
 
 fn printHelp(out: *Io.Writer) !void {
@@ -839,4 +838,12 @@ test encode {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expectEqualStrings("a%20%26%C3%A9", try encode(arena.allocator(), "a &é"));
+}
+
+test printHelp {
+    var out: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try printHelp(&out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "zaty open ") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "[--user-data-dir=…]") != null);
 }

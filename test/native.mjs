@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { endianness, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -75,6 +75,30 @@ try {
   assert.equal((await request("/tabs", {url:"x".repeat(950*1024)})).status, 413);
   assert.equal((await request("/plugins/demo/go", {})).status, 400);
   assert.equal((await request("/tabs/current/eval", {expression:2})).status, 400);
+  // Every browser operation in the published spec must reach the right
+  // native command. A local response here would also catch route drift.
+  const spec = JSON.parse(readFileSync(new URL("../openapi.json", import.meta.url)));
+  const samples = {
+    open_tab:{url:"about:blank"}, navigate:{to:"reload"}, answer:{accept:false},
+    click:{target:"#a"}, hover:{x:2,y:3}, type_text:{text:"text"}, press:{key:"A"},
+    select:{target:"select",option:"yes"}, upload:{target:"#file",files:["/tmp/example"]},
+    scroll:{dy:1}, wait:{selector:"#loading"}, eval:{expression:"1"}, start_network:{},
+    run_plugin:{key:"x"},
+  };
+  const names = {open_tab:"open",use_tab:"use",type_text:"type",start_network:"start",
+    stop_network:"stop",run_plugin:"run"};
+  for (const [path, operations] of Object.entries(spec.paths)) {
+    for (const [method, spec] of Object.entries(operations)) {
+      const op = spec.operationId;
+      if (op === "status" || op === "plugins") continue;
+      const target = path.replace("{tab}","current").replace("{plugin}","demo").replace("{action}","go");
+      const response = fetch(url + target, {headers,method:method.toUpperCase(),body:JSON.stringify(samples[op])});
+      const message = await Promise.race([next(), response.then(() => assert.fail(op + " did not reach the extension"))]);
+      assert.equal(message.command.op,names[op] ?? op);
+      reply(message.id,{ok:true});
+      assert.equal((await response).status,200);
+    }
+  }
   const tabs = run("tabs");
   const first = await next();
   assert.deepEqual(first.command, {op:"tabs"});

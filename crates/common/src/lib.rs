@@ -90,7 +90,7 @@ pub fn random() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 pub fn secret(path: &Path) -> Result<String> {
-    let key = fs::read_to_string(path)?;
+    let key = fs::read_to_string(path)?.trim().to_string();
     ensure!(
         key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()),
         "invalid {}",

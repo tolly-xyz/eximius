@@ -85,7 +85,31 @@ settings.with_replacement(stringify!($t),concat!("zatypota_api::",stringify!($t)
         }
         doc["paths"][path][verb] = op;
     }
-    std::fs::write("openapi.json", serde_json::to_string_pretty(&doc)? + "\n")?;
+    // Presence-only flags change the response media type. They belong to
+    // the public description and to the streaming methods in the client.
+    let mut public = doc.clone();
+    let network = &mut public["paths"]["/tabs/{tab}/network"]["get"];
+    for (name, description) in [
+        ("follow", "Stream new entries as NDJSON when present"),
+        ("match", "URL substring, for follow"),
+        ("types", "Comma-separated traffic types, for follow"),
+    ] {
+        network["parameters"].as_array_mut().unwrap().push(json!({
+            "name":name,"in":"query","description":description,
+            "allowEmptyValue":true,"schema":{"type":"string"}
+        }));
+    }
+    public["paths"]["/plugins/{plugin}/{action}"]["post"]["parameters"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "name":"log","in":"query","allowEmptyValue":true,"schema":{"type":"string"},
+            "description":"Include log records and stream as NDJSON when present"
+        }));
+    std::fs::write(
+        "openapi.json",
+        serde_json::to_string_pretty(&public)? + "\n",
+    )?;
     // Progenitor expects one successful response type. The streaming methods
     // use the same HTTP client and handle NDJSON incrementally.
     for item in doc["paths"].as_object_mut().unwrap().values_mut() {

@@ -107,13 +107,25 @@ fn validate(c: &Command) -> anyhow::Result<()> {
     }
     Ok(())
 }
+fn valid_tab(id: &str) -> bool {
+    id == "current"
+        || (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<u32>().is_ok())
+}
 fn plugin(app: &App, name: &str, action: &str, args: Value, q: &Query) -> Result<Command> {
+    for key in ["tab", "current"] {
+        if let Some(id) = q.get(key)
+            && !valid_tab(&id)
+        {
+            return Err(Error(404, format!("no tab {id}")));
+        }
+    }
     let dir = &app.launch.plugins;
     let path = dir.join(format!("{name}.js"));
     if !plugins::valid(name) || !path.is_file() {
         return Err(Error(404, plugins::missing(dir, &plugins::all(dir)?, name)));
     }
-    let src = std::fs::read_to_string(path)?;
+    let src = plugins::source(&path)
+        .map_err(|e| Error(422, format!("cannot read {}: {e}", path.display())))?;
     let p = plugins::parse(name, &src);
     let action = plugins::action(&p, action)
         .map_err(|e| Error(if p.error.is_some() { 422 } else { 404 }, e.to_string()))?
@@ -142,7 +154,12 @@ pub fn parse(
     bytes: &[u8],
     timeout: u32,
 ) -> Result<Request> {
-    let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
+    let decoded = path
+        .trim_start_matches('/')
+        .split('/')
+        .map(|s| percent_encoding::percent_decode_str(s).decode_utf8())
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let parts: Vec<&str> = decoded.iter().map(|v| v.as_ref()).collect();
     let body: Value = serde_json::from_slice(if bytes.is_empty() { b"{}" } else { bytes })?;
     if !body.is_object() {
         return Err(Error(400, "the request body must be a JSON object".into()));
@@ -154,7 +171,7 @@ pub fn parse(
         ("POST", ["tabs"]) => Command::Open(serde_json::from_value(body)?),
         ("POST", ["plugins", name, action]) => plugin(app, name, action, body, &q)?,
         (_, ["tabs", id, rest @ ..]) if rest.len() <= 1 => {
-            if *id != "current" && id.parse::<u32>().is_err() {
+            if !valid_tab(id) {
                 return Err(Error(404, format!("no tab {id}")));
             }
             tab = Some(id.to_string());

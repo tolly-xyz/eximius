@@ -53,12 +53,22 @@ impl Drop for Call {
         }
     }
 }
+fn write(out: &mut impl Write, msg: &[u8]) -> io::Result<()> {
+    out.write_all(&(msg.len() as u32).to_ne_bytes())?;
+    out.write_all(msg)?;
+    out.flush()
+}
+/// Only used before the port writer has started.
+pub fn fatal(reason: &str) -> io::Result<()> {
+    write(
+        &mut io::stdout().lock(),
+        &serde_json::to_vec(&json!({"fatal":reason}))?,
+    )
+}
 fn write_loop(mut rx: mpsc::Receiver<Vec<u8>>) -> io::Result<()> {
     let mut out = io::stdout().lock();
     while let Some(msg) = rx.blocking_recv() {
-        out.write_all(&(msg.len() as u32).to_ne_bytes())?;
-        out.write_all(&msg)?;
-        out.flush()?;
+        write(&mut out, &msg)?;
     }
     Ok(())
 }

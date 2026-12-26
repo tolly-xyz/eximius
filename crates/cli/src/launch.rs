@@ -34,8 +34,10 @@ pub async fn status(p: &Profile) -> Option<Status> {
         .into_inner();
     (s.name == "zatypota" && s.browser_pid > 1).then_some(s)
 }
-fn running(dir: &Path) -> bool {
-    UnixStream::connect(dir.join("SingletonSocket")).is_ok()
+fn browser_running(dir: &Path) -> bool {
+    fs::read_link(dir.join("SingletonSocket"))
+        .and_then(UnixStream::connect)
+        .is_ok()
 }
 pub async fn close(p: &Profile) -> Result<()> {
     let s = status(p)
@@ -47,7 +49,7 @@ pub async fn close(p: &Profile) -> Result<()> {
         rustix::process::Signal::TERM,
     )?;
     for _ in 0..200 {
-        if !running(&l.user_data_dir)
+        if !browser_running(&l.user_data_dir)
             && std::net::TcpStream::connect(("127.0.0.1", l.port)).is_err()
         {
             return Ok(());
@@ -197,7 +199,7 @@ fn prepare_pipe(p: &Profile) -> Result<File> {
 }
 async fn start(p: &Profile, l: &Launch, restore: bool) -> Result<()> {
     ensure!(
-        !running(&l.user_data_dir),
+        !browser_running(&l.user_data_dir),
         "a browser is already using {}",
         l.user_data_dir.display()
     );
@@ -257,6 +259,7 @@ async fn start(p: &Profile, l: &Launch, restore: bool) -> Result<()> {
         }
         cmd.arg(format!("--disable-features={extra}"));
     }
+    let _ = fs::remove_file(p.dir.join("failure"));
     atomic(&p.dir.join("launch.json"), serde_json::to_vec(l)?)?;
     atomic(&p.dir.join("log"), "")?;
     let log = File::options().append(true).open(p.dir.join("log"))?;
@@ -270,6 +273,11 @@ async fn start(p: &Profile, l: &Launch, restore: bool) -> Result<()> {
     for _ in 0..600 {
         if status(p).await.is_some() {
             return Ok(());
+        }
+        if let Ok(reason) = fs::read_to_string(p.dir.join("failure")) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{reason}; see zaty logs {}", p.name)
         }
         ensure!(
             child.try_wait()?.is_none(),
@@ -374,6 +382,36 @@ pub async fn open(p: &Profile, opts: Option<&ArgMatches>, tab: &mut String) -> R
         }
         return Ok(());
     }
+    // Check restart prerequisites before closing the old browser.
+    if cfg!(target_os = "linux")
+        && !l.headless
+        && env::var_os("DISPLAY").is_none()
+        && env::var_os("WAYLAND_DISPLAY").is_none()
+    {
+        bail!(
+            "{name} has to restart for this, but its window can't be opened from here; run this on its desktop"
+        )
+    }
+    let old = p.launch()?;
+    if old.port != l.port {
+        TcpListener::bind(("127.0.0.1", l.port))
+            .with_context(|| format!("port {} is already in use", l.port))?;
+    }
+    if old.user_data_dir != l.user_data_dir {
+        ensure!(
+            !browser_running(&l.user_data_dir),
+            "a browser is already using {}",
+            l.user_data_dir.display()
+        );
+    }
+    env::current_exe()?
+        .with_file_name("zaty-server")
+        .canonicalize()
+        .context("install zaty-server next to zaty")?;
+    Command::new(&l.browser)
+        .arg("--version")
+        .output()
+        .context("couldn't run browser")?;
     let before = client(p)?.tabs(None).await?.into_inner();
     let used = before
         .iter()

@@ -140,6 +140,17 @@ pub fn parse(name: &str, source: &str) -> Plugin {
     }
     p
 }
+/// Enforce the same source limit for discovery and invocation.
+pub fn source(path: &Path) -> Result<String> {
+    use std::io::Read;
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut text = String::new();
+    let file = fs::File::open(path)?;
+    ensure!(file.metadata()?.is_file(), "expected a regular file");
+    file.take(LIMIT + 1).read_to_string(&mut text)?;
+    ensure!(text.len() <= LIMIT as usize, "plugin exceeds 8 MiB");
+    Ok(text)
+}
 pub fn all(dir: &Path) -> Result<Vec<Plugin>> {
     let mut out = vec![];
     if dir.try_exists()? {
@@ -151,7 +162,14 @@ pub fn all(dir: &Path) -> Result<Vec<Plugin>> {
                 .and_then(|s| s.strip_suffix(".js"))
                 .filter(|s| valid(s))
             {
-                out.push(parse(name, &fs::read_to_string(&path)?));
+                out.push(match source(&path) {
+                    Ok(text) => parse(name, &text),
+                    Err(e) => Plugin {
+                        name: name.into(),
+                        actions: vec![],
+                        error: Some(format!("couldn't read {}: {e}", path.display())),
+                    },
+                });
             }
         }
     }

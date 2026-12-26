@@ -1,6 +1,7 @@
 mod bridge;
 mod routes;
 mod traffic;
+use anyhow::Context;
 use axum::{
     Json,
     body::{Body, to_bytes},
@@ -48,7 +49,7 @@ fn authorized(req: &Request<Incoming>, token: &str) -> io::Result<bool> {
         .get("host")
         .and_then(|s| s.to_str().ok())
         .and_then(|s| s.parse::<axum::http::uri::Authority>().ok())
-        .is_some_and(|v| matches!(v.host(), "localhost" | "127.0.0.1" | "[::1]"));
+        .is_some_and(|v| v.host().eq_ignore_ascii_case("localhost") || v.host() == "127.0.0.1");
     if !local
         || h.get_all("host").iter().count() != 1
         || h.contains_key("origin")
@@ -118,8 +119,22 @@ async fn serve(app: Arc<App>, req: Request<Incoming>) -> io::Result<Response> {
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    let dir = PathBuf::from(std::env::var("ZATY_PROFILE_DIR")?);
-    let launch: Launch = serde_json::from_slice(&std::fs::read(dir.join("launch.json"))?)?;
+    let dir = std::env::var_os("ZATY_PROFILE_DIR").map(PathBuf::from);
+    if let Err(error) = host(dir.clone()).await {
+        let reason = format!("{error:#}");
+        if let Some(dir) = dir {
+            let _ = zatypota_common::atomic(&dir.join("failure"), &reason);
+        }
+        bridge::fatal(&reason)?;
+        return Err(error);
+    }
+    Ok(())
+}
+async fn host(dir: Option<PathBuf>) -> anyhow::Result<()> {
+    let dir = dir.context("this browser wasn't started with zaty open")?;
+    let launch: Launch = serde_json::from_slice(
+        &std::fs::read(dir.join("launch.json")).context("couldn't read launch.json")?,
+    )?;
     let token = zatypota_common::secret(&dir.join("token"))?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", launch.port)).await?;
     let (bridge, push) = bridge::Bridge::start(launch.port, &dir, launch.network)?;
@@ -131,7 +146,10 @@ async fn main() -> anyhow::Result<()> {
         push,
     });
     loop {
-        let (tcp, _) = listener.accept().await?;
+        let Ok((tcp, _)) = listener.accept().await else {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            continue;
+        };
         let app = app.clone();
         tokio::spawn(async move {
             let _ = http1::Builder::new()

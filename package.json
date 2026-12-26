@@ -11,7 +11,7 @@
     "test:e2e": "node test/e2e.mjs",
     "postinstall": "wxt prepare",
     "codegen": "cargo run --locked -p zatypota-xtask",
-    "test:native": "cargo build --locked && node test/native.mjs"
+    "test:native": "cargo build --locked && node test/native.mjs && node test/launcher.mjs"
   },
   "dependencies": {
     "solid-js": "^1.9.5"

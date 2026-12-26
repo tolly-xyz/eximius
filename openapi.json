@@ -306,6 +306,15 @@
               "minimum": 1,
               "maximum": 600000
             }
+          },
+          {
+            "name": "log",
+            "in": "query",
+            "allowEmptyValue": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Include log records and stream as NDJSON when present"
           }
         ],
         "responses": {
@@ -3600,6 +3609,33 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 600000
+            }
+          },
+          {
+            "name": "follow",
+            "in": "query",
+            "description": "Stream new entries as NDJSON when present",
+            "allowEmptyValue": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "match",
+            "in": "query",
+            "description": "URL substring, for follow",
+            "allowEmptyValue": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "types",
+            "in": "query",
+            "description": "Comma-separated traffic types, for follow",
+            "allowEmptyValue": true,
+            "schema": {
+              "type": "string"
             }
           }
         ],

@@ -1,0 +1,13 @@
+[package]
+name = "zatypota-api"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+schemars = { workspace = true, optional = true }
+ts-rs = { workspace = true, optional = true }
+
+[features]
+codegen = ["dep:schemars", "dep:ts-rs"]

@@ -1,0 +1,28 @@
+[package]
+name = "zatypota-server"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "zaty-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-stream.workspace = true
+axum.workspace = true
+base64.workspace = true
+flate2.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+percent-encoding.workspace = true
+url.workspace = true
+zatypota-api.workspace = true
+zatypota-common.workspace = true
+futures-util.workspace = true

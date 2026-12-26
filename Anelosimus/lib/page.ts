@@ -1,6 +1,6 @@
 import { HttpError } from "./errors";
 
-type Outcome = { value?: any; error?: string } | null;
+type Outcome = { value?: any; error?: string; timedOut?: boolean } | null;
 
 /** The page a tab is showing. It stops being this one as soon as it navigates. */
 export type Page = { tabId: number; documentId?: string };
@@ -49,12 +49,15 @@ export async function callPage<T = any>(
           return { error: `${path.join(".")} isn't defined` };
         return { value: (await target(args)) ?? null };
       } catch (error) {
-        return { error: error instanceof Error ? error.message : String(error) };
+        return {
+          error: error instanceof Error ? error.message : String(error),
+          timedOut: error instanceof DOMException && error.name === "TimeoutError",
+        };
       }
     },
   });
   if (!outcome)
     throw new HttpError(409, "the page navigated away before the action finished");
-  if (outcome.error !== undefined) throw new HttpError(422, outcome.error);
+  if (outcome.error !== undefined) throw new HttpError(outcome.timedOut ? 504 : 422, outcome.error);
   return outcome.value;
 }

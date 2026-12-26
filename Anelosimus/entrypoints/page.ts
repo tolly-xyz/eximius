@@ -2,7 +2,7 @@
  * Runs in the page's isolated world, where the page's scripts can't see it. It
  * must not touch the DOM: any attribute or element it added would be visible.
  */
-import { unlessAborted } from "@/lib/errors";
+import { unlessAborted, waitTimeout } from "@/lib/errors";
 
 export default defineUnlistedScript(() => {
   const scope = globalThis as any;
@@ -295,13 +295,12 @@ export default defineUnlistedScript(() => {
           (!url || location.href.includes(url));
         return gone ? !present : present;
       };
-      const late = new Error(
-        `timed out waiting for ${gone ? "the absence of " : ""}${selector ?? text ?? url}`,
-      );
+      const late = new DOMException(waitTimeout(condition), "TimeoutError");
       const deadline = Date.now() + timeout;
       while (!met()) {
-        if (Date.now() > deadline) throw late;
-        await sleep(100);
+        const left = deadline - Date.now();
+        if (left <= 0) throw late;
+        await sleep(Math.min(left, 100));
       }
     }
 

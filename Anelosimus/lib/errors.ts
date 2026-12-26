@@ -1,3 +1,8 @@
+import type { Wait } from "./protocol";
+
+export const waitTimeout = ({ selector, text, url, gone }: Wait) =>
+  `timed out waiting for ${gone ? "the absence of " : ""}${selector ?? text ?? url}`;
+
 /** An error with an HTTP status, for the client to see. */
 export class HttpError extends Error {
   constructor(

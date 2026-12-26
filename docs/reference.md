@@ -39,7 +39,17 @@ sign-in is kept for later runs of the same profile, including headless ones.
 ### Prompt injection
 
 Text on a page may try to give an agent instructions, and this browser may be signed
-in to your accounts. Set `sites` in the profile to limit where an agent can go.
+in to your accounts. Set `extension.sites` in the profile to limit where an agent can go.
+
+## Addresses
+
+`zaty goto` and `zaty open` accept an absolute URL or a host with an optional port
+and path. They assume HTTPS except for `localhost`, its subdomains and loopback
+IPs. For example, `zaty goto localhost:3000/app` uses HTTP. To use HTTPS on
+loopback, specify it explicitly as in `zaty open work https://[::1]:8443/`.
+
+A single word after `open` names a profile. Use `zaty open http://localhost`
+to open the local server without specifying a port.
 
 ## Profiles
 
@@ -49,15 +59,24 @@ name, it's `default`, on port 42069.
 
 Configuration is optional, in `~/.config/zatypota/profiles/NAME.json`:
 
-| Setting | |
+```json
+{
+  "browser": { "headless": true },
+  "server": { "port": 42070 },
+  "extension": { "sites": ["example.com"] },
+  "network": false
+}
+```
+
+| Setting | Description |
 | --- | --- |
-| `browser` | path to the browser |
-| `user_data_dir` | browser data to use, instead of the profile's own |
-| `port` | otherwise it gets a free one the first time, and keeps it |
-| `headless` | `true` for no window; `--headed` and `--headless` override it |
+| `browser.executable` | path to the browser |
+| `browser.user_data_dir` | browser data to use, instead of the profile's own |
+| `server.port` | otherwise it gets a free one the first time, and keeps it |
+| `browser.headless` | `true` for no window; `--headed` and `--headless` override it |
 | `network` | `true` to always open it with `--network`, see [below](#recording-traffic) |
-| `flags` | list of extra browser flags |
-| `sites` | list of the only sites that commands may open, read or act on, such as `["example.com"]`. Includes subdomains. The browser itself can still go elsewhere. |
+| `browser.flags` | list of extra browser flags |
+| `extension.sites` | list of the only sites that commands may open, read or act on, such as `["example.com"]`. Includes subdomains. The browser itself can still go elsewhere. |
 
 Everything else is in `~/.local/share/zatypota/profiles/NAME`, including the log,
 which `zaty logs` prints. It has the path of each request, but not the content.
@@ -78,7 +97,7 @@ zaty.actions.title = async () => {
 `zaty run example title page=about` opens the address in a tab of its own, runs the
 function there, prints the result and closes the tab. `zaty run` lists what your
 plugins can do. They can also work in a tab that's already open, or go on and print
-things as they happen: [Writing plugins](../Zatypota/plugins.md) has the details, and
+things as they happen: [Writing plugins](plugins.md) has the details, and
 `zaty run --help` prints them.
 
 Plugins run with the extension's access, so only add ones you trust. Site-specific
@@ -109,6 +128,9 @@ curl -H "Authorization: Bearer $ZATY_TOKEN" $ZATY_URL/tabs
 
 or leave both to `zaty call GET /tabs`. Bodies are JSON objects, and errors look
 like `{"error": "…", "status": 404}`. Add `?timeout=MS` to any request (default 30000).
+
+`POST /tabs/ID/wait` uses the full request timeout. If the condition is still
+unmet, the server returns 504 and `zaty wait` exits with status 124.
 
 `ID` is a tab's number, or `current`. A `target` is a ref or a CSS selector.
 
@@ -216,12 +238,45 @@ Anyone with a profile's token controls every site it's signed in to. The token i
 readable only by you. The server listens only on 127.0.0.1, and drops requests that
 come from web pages.
 
+## Rust client
+
+The `zatypota-client` crate exports the generated client and shares payload
+types with the host via `zatypota-api`. Only the build tools need Progenitor.
+Use `Client::local` to connect with a profile's token.
+
+```rust
+use zatypota_client::Client;
+
+async fn list(port: u16, token: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let client = Client::local(port, token)?;
+    for tab in client.tabs(None).await?.iter() {
+        println!("{}  {:?}", tab.id, tab.title);
+    }
+    Ok(())
+}
+```
+
+The optional timeout is in milliseconds. Use `follow` for network events and
+`plugin_stream` for actions that log or yield. Both expose an asynchronous stream
+of JSON records. Dropping a stream ends the subscription. Dropping a request
+stops waiting for its reply. JavaScript already executing in a page can continue.
+
 ## Development
 
 ```sh
-bun run check                    # types and unit tests
-bun run test:e2e                 # drives a real browser; HEADLESS=1 needs no display
+npm ci
+npm run codegen
+npm run check
+ZATY="$PWD/target/debug/zaty" HEADLESS=1 npm run test:e2e
 ```
 
-`nix develop` has everything these need. `zig build` embeds the extension from
-`.output/`, so run `bun run build:extension` after changing it.
+`nix develop` provides the toolchain and Chromium. `npm run check` builds
+the extension, checks TypeScript, runs the Rust tests, exercises the packaged
+scripts with simulated browser events and tests both binaries against a simulated
+native port. `npm run test:e2e` uses real Chromium and
+defaults to the release build. Set `BROWSER` to choose its executable.
+
+`npm run codegen` regenerates `Anelosimus/lib/protocol.ts`, `openapi.json` and
+`crates/client/src/generated.rs` from the Rust payloads and `xtask/src/routes.txt`.
+Commit those outputs. Rebuild the embedded extension with `npm run build:extension`
+before running `cargo build` after a TypeScript change.

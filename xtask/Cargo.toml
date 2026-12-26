@@ -1,0 +1,16 @@
+[package]
+name = "zatypota-xtask"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+prettyplease.workspace = true
+progenitor.workspace = true
+schemars.workspace = true
+serde_json.workspace = true
+syn.workspace = true
+ts-rs.workspace = true
+zatypota-common = { workspace = true, features = ["codegen"] }
+zatypota-api = { workspace = true, features = ["codegen"] }

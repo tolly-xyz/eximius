@@ -1,95 +1,54 @@
 {
   lib,
-  stdenv,
-  stdenvNoCC,
-  bun,
+  rustPlatform,
+  importNpmLock,
   chromium,
   coreutils,
   makeBinaryWrapper,
   nodejs,
-  zig_0_17,
 }:
-
-let
-  version = (lib.importJSON ./package.json).version;
-
-  # Only builds can use the network whose result is known in advance. After changing
-  # dependencies, set outputHash to lib.fakeHash and copy the right one from the error.
-  nodeModules = stdenvNoCC.mkDerivation {
-    pname = "zaty-node-modules";
-    inherit version;
-    src = lib.fileset.toSource {
-      root = ./.;
-      fileset = lib.fileset.unions [
-        ./package.json
-        ./bun.lockb
-      ];
-    };
-    nativeBuildInputs = [ bun ];
-    dontConfigure = true;
-    # For every platform, so that they all have the same hash.
-    buildPhase = ''
-      export HOME=$TMPDIR
-      bun install --frozen-lockfile --ignore-scripts --no-progress --cpu='*' --os='*'
-    '';
-    installPhase = "cp -r node_modules $out";
-    dontFixup = true;
-    impureEnvVars = lib.fetchers.proxyImpureEnvVars ++ [ "NODE_EXTRA_CA_CERTS" ];
-    outputHashMode = "recursive";
-    outputHash = "sha256-Fy+AVNQrU5kCRhp4d6JXui1I4UwrhUzbnICNBwt6D0A=";
-  };
-in
-stdenv.mkDerivation {
+rustPlatform.buildRustPackage {
   pname = "zaty";
-  inherit version;
-
+  version = (lib.importJSON ./package.json).version;
   src = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [
       ./Anelosimus
-      ./Zatypota
-      ./build.zig
-      ./build.zig.zon
+      ./crates
+      ./docs
+      ./xtask
+      ./Cargo.lock
+      ./Cargo.toml
       ./package.json
+      ./package-lock.json
       ./tsconfig.json
       ./wxt.config.ts
     ];
   };
 
+  cargoLock.lockFile = ./Cargo.lock;
+  npmDeps = importNpmLock { npmRoot = ./.; };
   nativeBuildInputs = [
-    bun
-    makeBinaryWrapper
+    importNpmLock.npmConfigHook
     nodejs
-    zig_0_17
+    makeBinaryWrapper
   ];
-
-  # The extension, which build.zig embeds in the program.
   preBuild = ''
     export HOME=$TMPDIR
-    cp -r ${nodeModules} node_modules
-    chmod -R u+w node_modules
-    patchShebangs node_modules
-    # Without CI, WXT's spinner never ends in the zero-width terminal that builds get.
-    CI=1 bun run build:extension
+    CI=1 npm run build:extension
   '';
+  cargoBuildFlags = [ "-p" "zatypota-cli" "-p" "zatypota-server" ];
+  cargoTestFlags = [ "--workspace" ];
 
-  doCheck = true;
-  zigCheckFlags = [ "-Doptimize=Debug" ]; # much quicker to compile
-
-  # Suffixes, so that a browser that's already on the PATH wins.
   postInstall = ''
+    test -x $out/bin/zaty-server
     mkdir -p $out/share/skills/zaty
     $out/bin/zaty skill > $out/share/skills/zaty/SKILL.md
-    wrapProgram $out/bin/zaty --suffix PATH : ${
-      lib.makeBinPath [
-        chromium
-        coreutils
-      ]
-    }
+    wrapProgram $out/bin/zaty --suffix PATH : ${lib.makeBinPath [ chromium coreutils ]}
   '';
 
   meta = {
-    description = "Drives a real Chromium browser from the command line, an AI agent or HTTP";
+    description = "Drive Chromium from the command line or HTTP";
     homepage = "https://github.com/tolly-xyz/eximius";
     mainProgram = "zaty";
     platforms = lib.platforms.linux;

@@ -6,7 +6,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants, createDeflateRaw } from "node:zlib";
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync,
+  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
 import { connect } from "node:net";
@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
-const zatyPath = process.env.ZATY ?? join(root, "zig-out/bin/zaty");
+const zatyPath = process.env.ZATY ?? join(root, "target/release/zaty");
 const headless = Boolean(process.env.HEADLESS);
 const dir = mkdtempSync(join(tmpdir(), "zaty-e2e-"));
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -281,7 +281,7 @@ const tests = {
     assert.equal(await ok("POST", `${tab}/eval`, { expression: "typeof pageVariable" }), "undefined");
     assert.equal(await ok("POST", `${tab}/eval`, { expression: "pageVariable", world: "main" }), 7);
     assert.equal((await api("POST", `${tab}/eval`, { expression: "nope()" })).status, 422);
-    assert.equal((await api("POST", `${tab}/wait?timeout=500`, { text: "never" })).status, 422);
+    assert.equal((await api("POST", `${tab}/wait?timeout=500`, { text: "never" })).status, 504);
     await ok("DELETE", tab);
   },
 
@@ -596,7 +596,7 @@ const tests = {
   },
 
   async "commands follow links and tabs"() {
-    await zaty("goto", `${home}/links`);
+    await zaty("goto", home.slice("http://".length) + "/links");
     const [, popup] = (await zaty("click", "a[target]")).match(/opened tab (\d+)/);
     assert.match(await zaty("use", popup), /^\/popup/);
     await zaty("close-tab");
@@ -605,7 +605,13 @@ const tests = {
     assert.match(await zaty("click", "a[href='/next']"), /^\/next\n/);
     assert.match(await zaty("back"), /^\/links\n/);
     assert.match(await zaty("wait", "Hello"), /^\/links\n/);
-    await assert.rejects(zaty("wait", "never", "--timeout", "1000"), /timed out waiting for never/);
+    assert.deepEqual(await shell('"$zaty" wait never --timeout 300'), {
+      code: 124, out: "", err: "error: timed out waiting for never",
+    });
+    assert.deepEqual(await api("POST", "/tabs/current/wait?timeout=300", { text: "never" }), {
+      status: 504, data: { status: 504, error: "timed out waiting for never" },
+    });
+    assert.equal((await api("POST", "/tabs/current/wait", { selector: "[" })).status, 422);
   },
 
   async "profiles run side by side"() {
@@ -696,6 +702,7 @@ const tests = {
     assert.ok(at > 0 && program.indexOf("no current tab;", at + 1) < 0);
     program.write("NO CURRENT TAB;", at);
     const changed = join(dir, "zaty-changed");
+    copyFileSync(join(dirname(zatyPath), "zaty-server"), join(dir, "zaty-server"));
     writeFileSync(changed, program, { mode: 0o755 });
 
     const { browser } = JSON.parse(readFileSync(join(data, "main/launch.json"), "utf8"));
@@ -725,7 +732,7 @@ const tests = {
     await zaty("eval", "document.cookie = 'kept=yes; max-age=1000'", "--main");
     await zaty("close");
     await assert.rejects(api("GET", "/"));
-    assert.match(await zaty("open", home), new RegExp(`:${port}\\n`));
+    assert.match(await zaty("open", home.slice("http://".length)), new RegExp(`:${port}\\n`));
     await ok("GET", "/tabs");
     assert.equal(await zaty("eval", "document.cookie"), '"kept=yes"');
     assert.match(await zaty("open"), /already running/);

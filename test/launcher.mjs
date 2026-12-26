@@ -43,13 +43,14 @@ async function peer() {
     if (fd !== undefined) closeSync(fd);
   });
   const send = msg => {
-    const data = Buffer.from(JSON.stringify(msg));
+    const data = Buffer.isBuffer(msg) ? msg : Buffer.from(JSON.stringify(msg));
     const head = Buffer.alloc(4);
     head["writeUInt32" + endianness()](data.length);
     child.stdin.write(Buffer.concat([head, data]));
   };
   let data = Buffer.alloc(0);
   let synced = false;
+  let current = false;
   for await (const chunk of child.stdout) {
     data = Buffer.concat([data, chunk]);
     while (data.length >= 4) {
@@ -59,9 +60,11 @@ async function peer() {
       data = data.subarray(4 + n);
       if (msg.listening) {
         if (!launch.network) continue;
+        send(Buffer.from("{malformed"));
         send({traffic:{sync:3}});
         const url = "http://127.0.0.1:" + msg.listening + msg.push;
         const res = await fetch(url);
+        assert.equal(res.headers.get("x-content-type-options"), "nosniff");
         const reader = res.body.getReader();
         const {value} = await reader.read();
         const event = (type, params) => writeSync(fd, JSON.stringify({type, phase:1, source:{id:15}, params}) + ",\n");
@@ -69,13 +72,48 @@ async function peer() {
         event(2, {bytes:Buffer.from(value).toString("base64")});
         await reader.cancel();
       } else if (msg.traffic) {
-        assert.equal(msg.traffic.synced, 3);
         assert.equal(msg.traffic.line, 2);
-        synced = true;
+        if (msg.traffic.synced === 3) {
+          assert.equal(msg.traffic.problem, undefined);
+          closeSync(fd);
+          fd = undefined;
+          send({traffic:{sync:4}});
+        } else {
+          assert.equal(msg.traffic.synced, 4);
+          assert.match(msg.traffic.problem, /stopped writing/);
+          synced = true;
+        }
       } else {
-        assert.equal(msg.command.op, "tabs");
-        const body = JSON.stringify([{id:4,title:synced ? "synced" : "ready",url:"about:blank",current:true}]);
-        send({id:msg.id, status:200, type:"application/json", body});
+        const reply = value => send({id:msg.id, status:200, type:"application/json", body:JSON.stringify(value)});
+        const tab = {id:4, title:synced ? "synced" : "ready", url:"about:blank", current:false};
+        const blank = {id:5, title:"blank", url:"about:blank", current:true};
+        switch (msg.command.op) {
+          case "tabs":
+            reply(current ? [tab, blank] : [tab]);
+            break;
+          case "open":
+            assert.equal(current, false);
+            assert.equal(msg.command.args.url, "about:blank");
+            current = true;
+            reply(blank);
+            break;
+          case "close_tab":
+            assert.ok(current);
+            current = false;
+            reply({});
+            break;
+          case "start":
+            if (msg.tab === "4") assert.equal(current, false);
+            else assert.ok(msg.tab === "current" && current);
+            reply({});
+            break;
+          case "follow":
+            assert.ok(msg.tab === "current" && current);
+            send({id:msg.id, status:200, type:"application/x-ndjson", body:'{"value":42}\n'});
+            break;
+          default:
+            assert.fail(msg.command.op);
+        }
       }
     }
   }
@@ -96,6 +134,7 @@ async function test() {
   const {port} = listener.address();
   listener.close();
   await once(listener,"close");
+  assert.match((await run("list")).stdout, /^default +not running$/m);
   writeFileSync(join(configs,"fixture.json"),JSON.stringify({
     browser:{executable,headless:true,flags:["--from-profile"]},
     server:{port},extension:{sites:["example.test"]},
@@ -110,7 +149,10 @@ async function test() {
     assert.equal(read(join(dir,"launch.json")).port,port);
     assert.deepEqual(read(join(dir,"launch.json")).flags,["--from-profile","--extra"]);
     assert.match((await run("tabs")).stdout,/ready/);
-    await run("open","--network","--restart");
+    // Enabling recording restarts the browser with no selected tab.
+    await run("network", "start");
+    assert.match((await run("tabs")).stdout, /^\* 5  blank/m);
+    await run("close-tab");
     const second = manifest();
     assert.equal(first.key,second.key);
     assert.notEqual(first.version,second.version);
@@ -122,8 +164,13 @@ async function test() {
       if (!synced) await new Promise(resolve => setTimeout(resolve,50));
     }
     assert.ok(synced,"native host did not observe the NetLog marker");
+    await run("network", "start", "--tab", "4");
+    await run("network", "start");
+    await run("network", "start"); // reuse the current tab
+    await run("close-tab");
+    assert.equal((await run("network", "follow")).stdout, "42\n");
     await run("close");
-    console.log("ok    profile, flags, manifest, restart, identity, FIFO and NetLog sync");
+    console.log("ok    profile, manifest, restart, identity, NetLog sync and EOF, capture tab selection");
   } catch (e) {
     console.error(readFileSync(join(dir,"log"),"utf8"));
     throw e;

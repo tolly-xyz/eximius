@@ -7,7 +7,7 @@ use std::{
     collections::BTreeSet,
     env,
     fs::{self, File},
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write},
     net::TcpListener,
     os::unix::{fs::DirBuilderExt, net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
@@ -135,7 +135,7 @@ fn unpack(p: &Profile, l: &Launch) -> Result<PathBuf> {
     Ok(ext)
 }
 pub fn profiles() -> Result<BTreeSet<String>> {
-    let mut names = BTreeSet::new();
+    let mut names = BTreeSet::from([String::from("default")]);
     for base in [
         root("XDG_CONFIG_HOME", ".config")?,
         root("XDG_DATA_HOME", ".local/share")?,
@@ -341,7 +341,8 @@ pub async fn open(p: &Profile, opts: Option<&ArgMatches>, tab: &mut String) -> R
                 "with a window"
             }
         );
-        println!("{name} is already running");
+        // The caller may still have a URL to open if stdout was closed.
+        let _ = writeln!(io::stdout(), "{name} is already running");
         return Ok(());
     }
     let mut user = val("user-data-dir")

@@ -91,14 +91,14 @@ fn line(actions: &mut Vec<Action>, text: &str) -> Result<()> {
         };
         let mut args = rest.split_whitespace();
         while let Some(w) = args.next() {
-            if w == "--type" {
-                filter.types = Some(
-                    args.next()
-                        .context("--type needs a list")?
-                        .split(',')
-                        .map(String::from)
-                        .collect(),
-                );
+            let types = if w == "--type" {
+                Some(args.next().context("--type needs a list")?)
+            } else {
+                w.strip_prefix("--type=")
+            };
+            if let Some(list) = types {
+                anyhow::ensure!(!list.is_empty(), "--type needs a list");
+                filter.types = Some(list.split(',').map(String::from).collect());
             } else if filter.r#match.is_none() {
                 filter.r#match = Some(w.into())
             } else {
@@ -257,6 +257,13 @@ fn describes_actions_and_validates_arguments() {
         a.network.as_ref().unwrap().types.as_ref().unwrap(),
         &["fetch", "document"]
     );
+    let alt = parse(
+        "demo",
+        "// @action load\n// @network --type=fetch,document abc\n",
+    );
+    let filter = action(&alt, "load").unwrap().network.as_ref().unwrap();
+    assert_eq!(filter.r#match.as_deref(), Some("abc"));
+    assert_eq!(filter.types, a.network.as_ref().unwrap().types);
     for args in [
         serde_json::json!({}),
         serde_json::json!({"text":"a","id":""}),

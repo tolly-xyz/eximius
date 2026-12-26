@@ -26,19 +26,21 @@ fn stdin() -> Result<String> {
 fn input(s: &str) -> Result<String> {
     if s == "-" { stdin() } else { Ok(s.into()) }
 }
-fn print_tab(t: &Tab) {
+fn print_tab(t: &Tab) -> io::Result<()> {
+    let mut out = io::stdout().lock();
     if t.closed {
-        println!("the tab closed");
-        return;
+        return writeln!(out, "the tab closed");
     }
-    println!(
+    writeln!(
+        out,
         "{}\n{}",
         t.title.as_deref().unwrap_or_default(),
         t.url.as_deref().unwrap_or_default()
-    );
+    )?;
     for id in &t.opened {
-        println!("opened tab {id}; `zaty use {id}` switches to it")
+        writeln!(out, "opened tab {id}; `zaty use {id}` switches to it")?;
     }
+    Ok(())
 }
 async fn run() -> Result<()> {
     let mut app = args::command();
@@ -81,19 +83,19 @@ async fn run() -> Result<()> {
                 "usage: zaty open [PROFILE] [URL]"
             );
             launch::open(&p, Some(m), &mut tab).await?;
-            println!(
+            let info = writeln!(
+                io::stdout(),
                 "url: http://127.0.0.1:{}\nlog: {}",
                 p.launch()?.port,
                 p.dir.join("log").display()
             );
             if let Some(url) = url {
-                print_tab(
-                    &launch::client(&p)?
-                        .open_tab(timeout, &Open { url: url.into() })
-                        .await?
-                        .into_inner(),
-                )
+                let opened = launch::client(&p)?
+                    .open_tab(timeout, &Open { url: url.into() })
+                    .await?;
+                print_tab(&opened)?;
             }
+            info?;
             return Ok(());
         }
         "close" => return launch::close(&p).await,
@@ -363,7 +365,8 @@ async fn run() -> Result<()> {
             .await?
         }
         "eval" => {
-            println!(
+            writeln!(
+                io::stdout(),
                 "{}",
                 c.eval(
                     t,
@@ -375,10 +378,22 @@ async fn run() -> Result<()> {
                 )
                 .await?
                 .into_inner()
-            );
+            )?;
             return Ok(());
         }
         "network" => {
+            if matches!(first, Some("start" | "follow"))
+                && tab == "current"
+                && !c.tabs(timeout).await?.iter().any(|t| t.current)
+            {
+                c.open_tab(
+                    timeout,
+                    &Open {
+                        url: "about:blank".into(),
+                    },
+                )
+                .await?;
+            }
             let filter = Filter {
                 r#match: second.map(String::from),
                 types: arg("type").map(|s| s.split(',').map(String::from).collect()),
@@ -462,12 +477,12 @@ async fn run() -> Result<()> {
         }
         _ => unreachable!(),
     };
-    print_tab(&result);
+    print_tab(&result)?;
     Ok(())
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    if let Err(e) = tokio::select! { res=run()=>res, _=reader_closed()=>Ok(()) } {
+    if let Err(e) = run().await {
         let remote = match (
             e.downcast_ref::<Error<ApiError>>(),
             e.downcast_ref::<StreamError>(),
@@ -490,27 +505,5 @@ async fn main() {
             eprintln!("error: {e:#}")
         }
         std::process::exit(1)
-    }
-}
-
-/// When stdout is piped to head, even a silent action should be cancelled.
-async fn reader_closed() {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    let stdout = io::stdout();
-    loop {
-        tokio::time::sleep(std::time::Duration::from_millis(75)).await;
-        let mut fds = [PollFd::new(&stdout, PollFlags::empty())];
-        if poll(
-            &mut fds,
-            Some(&Timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            }),
-        )
-        .is_ok()
-            && fds[0].revents().intersects(PollFlags::ERR | PollFlags::HUP)
-        {
-            return;
-        }
     }
 }

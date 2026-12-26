@@ -6,6 +6,7 @@ use anyhow::Result;
 use axum::{body::Body, response::Response};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use frames::{Http2, Message, Reader};
+use rustix::fs::{Mode, OFlags, fcntl_setfl, open};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -49,13 +50,35 @@ impl Push {
         Response::builder()
             .header("content-type", "application/octet-stream")
             .header("cache-control", "no-store")
+            .header("x-content-type-options", "nosniff")
             .body(Body::from_stream(stream))
             .unwrap()
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum Event {
+    UrlRequestStartJob,
+    HttpTransactionReadResponseHeaders,
+    UrlRequestDelegateResponseStarted,
+    UrlRequestJobFilteredBytesRead,
+    Cancelled,
+    RequestAlive,
+    Http2SessionInitialized,
+    Http2SessionSendHeaders,
+    Http2Session,
+    SocketAlive,
+    SocketBytesSent,
+    SocketBytesReceived,
+    SslSocketBytesSent,
+    SslSocketBytesReceived,
+    #[serde(other)]
+    Ignored,
+}
 enum Input {
     Order(Value),
-    Event(String, Value),
+    Event(Event, Value),
+    Ended,
 }
 pub struct Traffic {
     pub push: Push,
@@ -68,7 +91,14 @@ impl Traffic {
             fs::rename(dir.join("traffic/log"), &pipe)?;
             let _ = fs::remove_dir(dir.join("traffic"));
         }
-        let file = File::options().read(true).write(true).open(pipe)?;
+        // The launcher keeps the FIFO open until startup. On a host restart
+        // there may be no writer left, so don't block in open or mask EOF.
+        let file = File::from(open(
+            pipe,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        fcntl_setfl(&file, OFlags::empty())?;
         let (tx, rx) = sync_channel(32);
         let push = Push {
             path: format!("/{}", zatypota_common::random()?),
@@ -79,7 +109,8 @@ impl Traffic {
             for input in rx {
                 match input {
                     Input::Order(o) => log.order(o),
-                    Input::Event(name, e) => log.event(&name, &e),
+                    Input::Event(name, e) => log.event(name, &e),
+                    Input::Ended => log.ended(),
                 }
                 log.wake();
             }
@@ -87,9 +118,10 @@ impl Traffic {
         let events = tx.clone();
         let names = dir.join("traffic-names.json");
         std::thread::spawn(move || {
-            if let Err(e) = read(file, &names, events) {
+            if let Err(e) = read(file, &names, &events) {
                 eprintln!("NetLog ended: {e}")
             }
+            let _ = events.send(Input::Ended);
         });
         Ok(Self { tx, push })
     }
@@ -97,33 +129,57 @@ impl Traffic {
         let _ = self.tx.send(Input::Order(o));
     }
 }
-fn read(file: File, path: &Path, tx: SyncSender<Input>) -> Result<()> {
-    let mut names: HashMap<u64, String> = fs::read(path)
+fn event_names(raw: &str) -> Result<HashMap<u64, Event>> {
+    #[derive(serde::Deserialize)]
+    struct Constants {
+        #[serde(rename = "logEventTypes")]
+        types: HashMap<Event, u64>,
+    }
+    // Read just the constants object. The events array can start on either line.
+    use serde::Deserialize;
+    let header = Constants::deserialize(&mut serde_json::Deserializer::from_str(raw))?;
+    Ok(header
+        .types
+        .into_iter()
+        .filter(|(name, _)| *name != Event::Ignored)
+        .map(|(name, id)| (id, name))
+        .collect())
+}
+fn parse_event(raw: &str, names: &HashMap<u64, Event>) -> Option<Input> {
+    // Chromium normally writes the numeric event type last. Skip irrelevant
+    // events before allocating their params. Fall back for reordered fields.
+    if let Some((_, tail)) = raw.rsplit_once("\"type\":")
+        && let Ok(id) = tail.strip_suffix('}')?.trim().parse::<u64>()
+        && !names.contains_key(&id)
+    {
+        return None;
+    }
+    let e: Value = serde_json::from_str(raw).ok()?;
+    let name = names.get(&e["type"].as_u64()?)?;
+    Some(Input::Event(*name, e))
+}
+fn read(file: File, path: &Path, tx: &SyncSender<Input>) -> Result<()> {
+    let mut names: HashMap<u64, Event> = fs::read(path)
         .ok()
         .and_then(|v| serde_json::from_slice(&v).ok())
         .unwrap_or_default();
-    for line in BufReader::new(file).lines() {
-        let line = line?;
-        let raw = line.trim().trim_end_matches(',');
-        if raw.starts_with("{\"constants\":") {
-            let header: Value = serde_json::from_str(&format!("{raw}}}"))?;
-            names = header["constants"]["logEventTypes"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter_map(|(k, v)| Some((v.as_u64()?, k.clone())))
-                .collect();
+    names.retain(|_, event| *event != Event::Ignored);
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let raw = line.trim().trim_end_matches(',').trim_end();
+        if let Some(constants) = raw.strip_prefix("{\"constants\":") {
+            names = event_names(constants)?;
             zatypota_common::atomic(path, serde_json::to_vec(&names)?)?;
             continue;
         }
-        if raw.len() > 8 * 1024 * 1024 {
-            continue;
-        }
-        let Ok(e) = serde_json::from_str::<Value>(raw) else {
-            continue;
-        };
-        if let Some(name) = e["type"].as_u64().and_then(|i| names.get(&i))
-            && tx.send(Input::Event(name.clone(), e)).is_err()
+        if raw.len() <= 8 * 1024 * 1024
+            && let Some(event) = parse_event(raw, &names)
+            && tx.send(event).is_err()
         {
             break;
         }
@@ -182,7 +238,7 @@ struct Job {
     early: Vec<Message>,
     early_size: usize,
     readers: [Reader; 2],
-    lost: bool,
+    lost: Option<&'static str>,
 }
 impl Job {
     fn header(&self, k: &str) -> Option<&str> {
@@ -248,7 +304,7 @@ impl Job {
         }
     }
     fn socket(&mut self, out: &Writer, sent: bool, bytes: &[u8]) {
-        if self.lost {
+        if self.lost.is_some() {
             return;
         }
         match self.readers[sent as usize].feed(sent, bytes) {
@@ -258,7 +314,7 @@ impl Job {
                 }
             }
             Err(_) => {
-                self.lost = true;
+                self.lost = Some("could not decode WebSocket frames");
                 self.ended = Some(Instant::now());
             }
         }
@@ -269,11 +325,8 @@ impl Job {
     fn finish(self, out: &Writer) {
         let Some(id) = self.claim else { return };
         let meta = json!({"of":id,"began":self.began,"done":true});
-        if self.lost {
-            send(
-                out,
-                json!({"of":id,"lost":"could not decode WebSocket frames","done":true}),
-            )
+        if let Some(reason) = self.lost {
+            send(out, json!({"of":id,"lost":reason,"done":true}))
         } else if self.cancelled || self.sse || self.ws {
             send(out, meta)
         } else if self.too_big {
@@ -302,6 +355,7 @@ struct Log {
     push: Push,
     out: Writer,
     line: u64,
+    ended: bool,
     recording: bool,
     following: bool,
     jobs: HashMap<i64, Job>,
@@ -316,6 +370,7 @@ impl Log {
             push,
             out,
             line: 0,
+            ended: false,
             recording: false,
             following: false,
             jobs: HashMap::new(),
@@ -332,7 +387,30 @@ impl Log {
             self.push.wake.notify_one()
         }
     }
+    fn failed_sync(&self, id: u64) {
+        send(
+            &self.out,
+            json!({"synced":id,"line":self.line,"problem":"the browser stopped writing its traffic log. Run `zaty open --network --restart` to resume recording"}),
+        );
+    }
+    fn ended(&mut self) {
+        self.ended = true;
+        self.following = false;
+        for (_, id) in std::mem::take(&mut self.syncs) {
+            self.failed_sync(id);
+        }
+        self.jobs.clear();
+        self.claims.clear();
+        self.sockets.clear();
+        self.sessions.clear();
+    }
     fn order(&mut self, o: Value) {
+        if self.ended {
+            if let Some(id) = o["sync"].as_u64() {
+                self.failed_sync(id);
+            }
+            return;
+        }
         let next = self.push.mark.load(SeqCst) + 1;
         if let Some(sync) = o["sync"].as_u64() {
             self.syncs.push((next, sync))
@@ -415,7 +493,7 @@ impl Log {
             }
         }
     }
-    fn event(&mut self, name: &str, e: &Value) {
+    fn event(&mut self, name: Event, e: &Value) {
         self.line += 1;
         let Some(id) = e["source"]["id"].as_i64() else {
             return;
@@ -424,7 +502,7 @@ impl Log {
         let phase = e["phase"].as_u64().unwrap_or(0);
         let dependency = p["source_dependency"]["id"].as_i64();
         match name {
-            "URL_REQUEST_START_JOB" if phase == 1 => {
+            Event::UrlRequestStartJob if phase == 1 => {
                 self.jobs
                     .retain(|_, j| j.ended.is_none_or(|t| t.elapsed() < Duration::from_secs(5)));
                 let j = self.jobs.entry(id).or_insert_with(|| Job {
@@ -436,7 +514,7 @@ impl Log {
                 j.status = 0;
                 j.headers.clear();
             }
-            "HTTP_TRANSACTION_READ_RESPONSE_HEADERS" => {
+            Event::HttpTransactionReadResponseHeaders => {
                 let Some(j) = self.jobs.get_mut(&id) else {
                     return;
                 };
@@ -455,7 +533,7 @@ impl Log {
                     .map(|(k, v)| (k.into(), v.trim().into()))
                     .collect();
             }
-            "URL_REQUEST_DELEGATE_RESPONSE_STARTED" if phase == 1 => {
+            Event::UrlRequestDelegateResponseStarted if phase == 1 => {
                 let Some(j) = self.jobs.get_mut(&id) else {
                     return;
                 };
@@ -469,19 +547,26 @@ impl Log {
                 j.ws = matches!(j.status, 101 | 200)
                     && (j.url.starts_with("ws:") || j.url.starts_with("wss:"));
                 if j.ws {
-                    let accept = j.header("sec-websocket-accept").map(str::to_owned);
-                    for socket in self.sockets.values_mut() {
-                        if accept.is_some() && socket.accept == accept {
-                            socket.request = Some(id);
-                            for sent in [false, true] {
-                                j.socket(
-                                    &self.out,
-                                    sent,
-                                    &std::mem::take(&mut socket.early[sent as usize]),
-                                )
-                            }
-                            break;
+                    let accept = j.header("sec-websocket-accept");
+                    if let Some(socket) = self
+                        .sockets
+                        .values_mut()
+                        .find(|s| accept.is_some() && s.accept.as_deref() == accept)
+                    {
+                        socket.request = Some(id);
+                        for sent in [false, true] {
+                            j.socket(
+                                &self.out,
+                                sent,
+                                &std::mem::take(&mut socket.early[sent as usize]),
+                            );
                         }
+                    } else if !self.sockets.values().any(|s| {
+                        s.h2.as_ref()
+                            .is_some_and(|h| h.streams.values().any(|request| *request == id))
+                    }) {
+                        j.lost = Some("zaty can't find its data in the browser's log");
+                        j.ended = Some(Instant::now());
                     }
                 } else if !j.sse && !self.recording && !j.url.ends_with(&self.push.path) {
                     self.jobs.remove(&id);
@@ -489,7 +574,7 @@ impl Log {
                 }
                 self.settle(0);
             }
-            "URL_REQUEST_JOB_FILTERED_BYTES_READ" => {
+            Event::UrlRequestJobFilteredBytesRead => {
                 let Some(j) = self.jobs.get_mut(&id) else {
                     return;
                 };
@@ -509,12 +594,12 @@ impl Log {
                     }
                 }
             }
-            "CANCELLED" => {
+            Event::Cancelled => {
                 if let Some(j) = self.jobs.get_mut(&id) {
                     j.cancelled = true
                 }
             }
-            "REQUEST_ALIVE" if phase == 2 => {
+            Event::RequestAlive if phase == 2 => {
                 if let Some(j) = self.jobs.get_mut(&id) {
                     if j.ws {
                         return;
@@ -523,7 +608,7 @@ impl Log {
                 }
                 self.end(id);
             }
-            "HTTP2_SESSION_INITIALIZED" => {
+            Event::Http2SessionInitialized => {
                 if let Some(socket) = dependency {
                     self.sessions.insert(id, socket);
                     self.sockets.insert(
@@ -536,7 +621,7 @@ impl Log {
                     );
                 }
             }
-            "HTTP2_SESSION_SEND_HEADERS"
+            Event::Http2SessionSendHeaders
                 if p["headers"]
                     .as_array()
                     .is_some_and(|a| a.iter().any(|h| h == ":protocol: websocket")) =>
@@ -552,16 +637,16 @@ impl Log {
                     h2.streams.insert(stream as u32, request);
                 }
             }
-            "HTTP2_SESSION" if phase == 2 => {
+            Event::Http2Session if phase == 2 => {
                 if let Some(socket) = self.sessions.remove(&id) {
                     self.close(socket)
                 }
             }
-            "SOCKET_ALIVE" if phase == 2 => self.close(id),
-            "SOCKET_BYTES_SENT"
-            | "SOCKET_BYTES_RECEIVED"
-            | "SSL_SOCKET_BYTES_SENT"
-            | "SSL_SOCKET_BYTES_RECEIVED" => {
+            Event::SocketAlive if phase == 2 => self.close(id),
+            Event::SocketBytesSent
+            | Event::SocketBytesReceived
+            | Event::SslSocketBytesSent
+            | Event::SslSocketBytesReceived => {
                 if !self.sockets.contains_key(&id)
                     && !p["bytes"]
                         .as_str()
@@ -570,7 +655,15 @@ impl Log {
                     return;
                 }
                 if let Some(bytes) = decode(p) {
-                    self.socket(id, name.starts_with("SSL"), name.ends_with("SENT"), &bytes);
+                    self.socket(
+                        id,
+                        matches!(
+                            name,
+                            Event::SslSocketBytesReceived | Event::SslSocketBytesSent
+                        ),
+                        matches!(name, Event::SslSocketBytesSent | Event::SocketBytesSent),
+                        &bytes,
+                    );
                 }
             }
             _ => {}
@@ -603,6 +696,7 @@ impl Log {
                 self.end(request)
             }
             if let Some(h) = s.h2 {
+                self.sessions.retain(|_, socket| *socket != id);
                 for request in h.streams.into_values() {
                     self.end(request)
                 }
@@ -695,22 +789,95 @@ mod tests {
     }
     fn response(log: &mut Log, id: i64, tag: &str) {
         let mut event = |name, params| {
-            log.event(name,&json!({"phase":if name=="REQUEST_ALIVE"{2}else{1},"source":{"id":id},"params":params}))
+            log.event(name,&json!({"phase":if name==Event::RequestAlive{2}else{1},"source":{"id":id},"params":params}))
         };
-        event("URL_REQUEST_START_JOB", json!({"url":URL,"method":"GET"}));
+        event(Event::UrlRequestStartJob, json!({"url":URL,"method":"GET"}));
         event(
-            "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+            Event::HttpTransactionReadResponseHeaders,
             json!({"headers":["HTTP/1.1 200 OK",format!("Test: {tag}")]}),
         );
-        event("URL_REQUEST_DELEGATE_RESPONSE_STARTED", json!({}));
+        event(Event::UrlRequestDelegateResponseStarted, json!({}));
         event(
-            "URL_REQUEST_JOB_FILTERED_BYTES_READ",
+            Event::UrlRequestJobFilteredBytesRead,
             json!({"bytes":BASE64_STANDARD.encode(tag)}),
         );
-        event("REQUEST_ALIVE", json!({}));
+        event(Event::RequestAlive, json!({}));
     }
     fn claim(id: u64, tag: &str, after: u64) -> Value {
         json!({"claim":{"id":id,"url":format!("{URL}#hash"),"method":"GET","status":200,"headers":[["test",tag]],"after":after,"wanted":true}})
+    }
+    #[test]
+    fn constants_and_events_are_filtered_with_either_header_layout() {
+        let constants = r#"{"logEventTypes":{"URL_REQUEST_START_JOB":1,"SOME_OTHER_EVENT":2,"HTTP2_SESSION_SEND_HEADERS":3,"DNS":4}}"#;
+        for suffix in [",", r#","events":["#] {
+            let names = event_names(&format!("{constants}{suffix}")).unwrap();
+            assert_eq!(
+                names,
+                HashMap::from([
+                    (1, Event::UrlRequestStartJob),
+                    (3, Event::Http2SessionSendHeaders)
+                ])
+            );
+            assert!(parse_event(r#"{"source":{"type":1},"type":2}"#, &names).is_none());
+            for raw in [
+                r#"{"source":{"type":2},"type":1}"#,
+                r#"{"type":1,"source":{"type":2}}"#,
+            ] {
+                assert!(matches!(
+                    parse_event(raw, &names),
+                    Some(Input::Event(Event::UrlRequestStartJob, _))
+                ));
+            }
+        }
+    }
+    #[test]
+    fn end_of_log_fails_pending_and_future_syncs() {
+        let (mut log, mut rx) = fixture();
+        log.order(json!({"sync":5}));
+        log.order(json!({"sync":6}));
+        log.ended();
+        log.order(json!({"sync":7}));
+        for id in 5..=7 {
+            let reply = next(&mut rx);
+            assert_eq!(reply["synced"], id);
+            assert!(reply["problem"].is_string());
+        }
+        assert!(log.syncs.is_empty());
+    }
+    #[test]
+    fn websocket_needs_a_socket_or_an_extended_connect_stream() {
+        for connected in [false, true] {
+            let (mut log, mut rx) = fixture();
+            let url = "wss://example.test/live";
+            log.event(
+                Event::UrlRequestStartJob,
+                &json!({"phase":1,"source":{"id":9},"params":{"url":url,"method":"GET"}}),
+            );
+            log.event(
+                Event::HttpTransactionReadResponseHeaders,
+                &json!({"source":{"id":9},"params":{"headers":["HTTP/2 200 OK"]}}),
+            );
+            if connected {
+                log.event(
+                    Event::Http2SessionInitialized,
+                    &json!({"source":{"id":2},"params":{"source_dependency":{"id":7}}}),
+                );
+                log.event(Event::Http2SessionSendHeaders, &json!({"source":{"id":2},"params":{"source_dependency":{"id":9},"stream_id":1,"headers":[":protocol: websocket"]}}));
+            }
+            log.event(
+                Event::UrlRequestDelegateResponseStarted,
+                &json!({"phase":1,"source":{"id":9}}),
+            );
+            log.order(json!({"claim":{"id":8,"url":url,"method":"GET","status":200,"headers":[],"wanted":true}}));
+            if connected {
+                assert!(rx.try_recv().is_err());
+                log.close(7);
+            }
+            let reply = next(&mut rx);
+            assert_eq!(reply["of"], 8);
+            assert_eq!(reply["done"], true);
+            assert_eq!(reply["lost"].is_string(), !connected);
+        }
     }
     #[test]
     fn joins_in_both_orders_and_checks_headers() {
@@ -735,9 +902,9 @@ mod tests {
         response(&mut log, 1, "old");
         log.order(claim(3, "old", 5));
         log.order(json!({"sync":4}));
-        log.event("URL_REQUEST_START_JOB",&json!({"source":{"id":2},"phase":1,"params":{"url":"http://127.0.0.1:42069/push","method":"GET"}}));
+        log.event(Event::UrlRequestStartJob,&json!({"source":{"id":2},"phase":1,"params":{"url":"http://127.0.0.1:42069/push","method":"GET"}}));
         log.event(
-            "URL_REQUEST_JOB_FILTERED_BYTES_READ",
+            Event::UrlRequestJobFilteredBytesRead,
             &json!({"source":{"id":2},"params":{"bytes":BASE64_STANDARD.encode("1\n")}}),
         );
         assert!(next(&mut rx)["missing"].is_string());

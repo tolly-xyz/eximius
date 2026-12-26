@@ -139,6 +139,16 @@ try {
   const timeout = await next();
   post({id:timeout.id,status:504,type:"application/json",body:'{"status":504,"error":"timed out"}'});
   assert.equal((await failed).code,124);
+  // Closing stdout must not silently cancel a non-streaming browser action.
+  const action = spawn(cli, ["eval", "pending()"], {env});
+  const exited = once(action, "exit");
+  const work = await next();
+  assert.equal(work.command.op, "eval");
+  action.stdout.destroy();
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(action.exitCode, null);
+  post({id:work.id,status:504,type:"application/json",body:'{"status":504,"error":"timed out"}'});
+  assert.equal((await exited)[0], 124);
   const stream = spawn(cli, ["run","demo","go","key=abc"],{env});
   const sub = await next();
   const send = body => post({id:sub.id,status:200,type:"application/x-ndjson",body,more:true});

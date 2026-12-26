@@ -39,7 +39,7 @@ sign-in is kept for later runs of the same profile, including headless ones.
 ### Prompt injection
 
 Text on a page may try to give an agent instructions, and this browser may be signed
-in to your accounts. Set `sites` in the profile to limit where an agent can go.
+in to your accounts. Set `extension.sites` in the profile to limit where an agent can go.
 
 ## Profiles
 
@@ -49,15 +49,24 @@ name, it's `default`, on port 42069.
 
 Configuration is optional, in `~/.config/zatypota/profiles/NAME.json`:
 
-| Setting | |
+```json
+{
+  "browser": { "headless": true },
+  "server": { "port": 42070 },
+  "extension": { "sites": ["example.com"] },
+  "network": false
+}
+```
+
+| Setting | Description |
 | --- | --- |
-| `browser` | path to the browser |
-| `user_data_dir` | browser data to use, instead of the profile's own |
-| `port` | otherwise it gets a free one the first time, and keeps it |
-| `headless` | `true` for no window; `--headed` and `--headless` override it |
+| `browser.executable` | path to the browser |
+| `browser.user_data_dir` | browser data to use, instead of the profile's own |
+| `server.port` | otherwise it gets a free one the first time, and keeps it |
+| `browser.headless` | `true` for no window; `--headed` and `--headless` override it |
 | `network` | `true` to always open it with `--network`, see [below](#recording-traffic) |
-| `flags` | list of extra browser flags |
-| `sites` | list of the only sites that commands may open, read or act on, such as `["example.com"]`. Includes subdomains. The browser itself can still go elsewhere. |
+| `browser.flags` | list of extra browser flags |
+| `extension.sites` | list of the only sites that commands may open, read or act on, such as `["example.com"]`. Includes subdomains. The browser itself can still go elsewhere. |
 
 Everything else is in `~/.local/share/zatypota/profiles/NAME`, including the log,
 which `zaty logs` prints. It has the path of each request, but not the content.
@@ -218,11 +227,11 @@ come from web pages.
 
 ## Rust client
 
-The §zatypota-client§ crate exports the generated client and shares payload
-types with the host via §zatypota-api§. Only the build tools need Progenitor.
-Use §Client::local§ to connect with a profile's token.
+The `zatypota-client` crate exports the generated client and shares payload
+types with the host via `zatypota-api`. Only the build tools need Progenitor.
+Use `Client::local` to connect with a profile's token.
 
-§§§rust
+```rust
 use zatypota_client::Client;
 
 async fn list(port: u16, token: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -232,28 +241,28 @@ async fn list(port: u16, token: &str) -> Result<(), Box<dyn std::error::Error>> 
     }
     Ok(())
 }
-§§§
+```
 
-The optional timeout is in milliseconds. Use §follow§ for network events and
-§plugin_stream§ for actions that log or yield. Both expose an asynchronous stream
+The optional timeout is in milliseconds. Use `follow` for network events and
+`plugin_stream` for actions that log or yield. Both expose an asynchronous stream
 of JSON records. Dropping a stream ends the subscription. Dropping a request
 stops waiting for its reply. JavaScript already executing in a page can continue.
 
 ## Development
 
-§§§sh
+```sh
 npm ci
 npm run codegen
 npm run check
 ZATY="$PWD/target/debug/zaty" HEADLESS=1 npm run test:e2e
-§§§
+```
 
-§nix develop§ provides the toolchain and Chromium. §npm run check§ builds
+`nix develop` provides the toolchain and Chromium. `npm run check` builds
 the extension, checks TypeScript, runs the Rust tests, then tests both binaries
-against a simulated native port. §npm run test:e2e§ uses real Chromium and
-defaults to the release build. Set §BROWSER§ to choose its executable.
+against a simulated native port. `npm run test:e2e` uses real Chromium and
+defaults to the release build. Set `BROWSER` to choose its executable.
 
-§npm run codegen§ regenerates §Anelosimus/lib/protocol.ts§, §openapi.json§ and
-§crates/client/src/generated.rs§ from the Rust payloads and §xtask/src/routes.txt§.
-Commit those outputs. Rebuild the embedded extension with §npm run build:extension§
-before running §cargo build§ after a TypeScript change.
+`npm run codegen` regenerates `Anelosimus/lib/protocol.ts`, `openapi.json` and
+`crates/client/src/generated.rs` from the Rust payloads and `xtask/src/routes.txt`.
+Commit those outputs. Rebuild the embedded extension with `npm run build:extension`
+before running `cargo build` after a TypeScript change.

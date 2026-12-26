@@ -46,7 +46,8 @@ npm run build
 install -Dm755 -t ~/.local/bin target/release/zaty target/release/zaty-server
 ```
 
-This builds a single program, `zig-out/bin/zaty`. Copy it to a folder on your `PATH`.
+Keep `zaty` and `zaty-server` together so the CLI can find the native host.
+Make sure `~/.local/bin` is on your `PATH`.
 
 Google Chrome doesn't work, because it no longer lets a program load an extension
 when it starts. If `zaty` can't find Chromium, pass `--browser PATH`.
@@ -83,8 +84,8 @@ web page
 
 1. `zaty open` starts Chromium as an ordinary process and has it load the zaty
    extension. It doesn't use a remote debugging port or WebDriver.
-2. The extension opens a native messaging port. Chromium starts §zaty-server§
-   using the native host manifest that §zaty open§ installed in this profile.
+2. The extension opens a native messaging port. Chromium starts `zaty-server`
+   using the native host manifest that `zaty open` installed in this profile.
 3. The server listens on loopback and authenticates requests with a profile token.
    It validates commands before forwarding them to the extension.
 4. The extension checks the live tab and the profile's allowed sites, then runs

@@ -78,9 +78,13 @@ fn read_loop(pending: Pending, traffic: Option<Traffic>) -> anyhow::Result<()> {
             if let Some(tx) = pending.lock().unwrap().get(&reply.id) {
                 let _ = tx.try_send(reply);
             }
-        } else if let Some(t) = &traffic {
-            let v: Value = serde_json::from_slice(&buf)?;
-            t.order(v["traffic"].clone());
+        } else if let Some(t) = &traffic
+            && let Ok(mut v) = serde_json::from_slice::<Value>(&buf)
+            && v["traffic"].is_object()
+        {
+            t.order(v["traffic"].take());
+        } else {
+            eprintln!("ignoring invalid native message ({len} bytes)");
         }
     }
 }

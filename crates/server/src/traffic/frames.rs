@@ -129,6 +129,7 @@ pub struct Http2 {
     pub streams: std::collections::HashMap<u32, i64>,
     pending: [Vec<u8>; 2],
     preface: bool,
+    server_settings: bool,
 }
 pub struct Frame {
     pub id: i64,
@@ -160,10 +161,19 @@ impl Http2 {
             }
             at += 9 + len;
             let id = u32::from_be_bytes(h[5..9].try_into()?) & 0x7fff_ffff;
+            let mut payload = &h[9..9 + len];
+            // Only the server's first non-ACK SETTINGS matters. A session
+            // without extended CONNECT cannot carry Chromium WebSockets.
+            if !sent && h[3] == 4 && h[4] & 1 == 0 && !self.server_settings {
+                self.server_settings = true;
+                ensure!(
+                    payload.as_chunks::<6>().0.contains(&[0, 8, 0, 0, 0, 1]),
+                    "HTTP/2 session does not support extended CONNECT"
+                );
+            }
             let Some(&request) = self.streams.get(&id) else {
                 continue;
             };
-            let mut payload = &h[9..9 + len];
             if h[3] == 0 && h[4] & 8 != 0 {
                 ensure!(
                     !payload.is_empty() && (payload[0] as usize) < len,
@@ -259,6 +269,16 @@ mod tests {
         assert_eq!(msg[0].event.as_deref(), Some("tick"));
         assert_eq!(msg[0].data, b"1\n2");
         assert_eq!(b, b"data: 3");
+    }
+    #[test]
+    fn only_keep_sessions_advertising_extended_connect() {
+        let mut h = Http2::default();
+        let empty_settings = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+        assert!(h.feed(false, &empty_settings).is_err());
+        let mut h = Http2::default();
+        h.feed(false, &[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 8]).unwrap();
+        h.feed(false, &[0, 0, 0, 1]).unwrap();
+        h.feed(false, &empty_settings).unwrap();
     }
     #[test]
     fn multiplexed() {

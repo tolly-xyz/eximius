@@ -20,7 +20,13 @@ pub async fn stream(
     unwrap: bool,
 ) -> Result<()> {
     let mut records = std::pin::pin!(records);
-    while let Some(next) = records.next().await {
+    let mut closed = std::pin::pin!(reader_closed());
+    loop {
+        let next = tokio::select! {
+            item = records.next() => item,
+            _ = &mut closed => return Ok(()),
+        };
+        let Some(next) = next else { break };
         let v = next?;
         if unwrap && let Some(log) = v["log"].as_str() {
             eprintln!("{log}");
@@ -169,4 +175,26 @@ pub fn network(v: &Value, id: Option<&str>, after: Option<u64>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// When stdout is piped to head, even a silent action should be cancelled.
+async fn reader_closed() {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let stdout = io::stdout();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+        let mut fds = [PollFd::new(&stdout, PollFlags::empty())];
+        if poll(
+            &mut fds,
+            Some(&Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            }),
+        )
+        .is_ok()
+            && fds[0].revents().intersects(PollFlags::ERR | PollFlags::HUP)
+        {
+            return;
+        }
+    }
 }

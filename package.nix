@@ -50,6 +50,7 @@ rustPlatform.buildRustPackage {
   meta = {
     description = "Drive Chromium from the command line or HTTP";
     homepage = "https://github.com/tolly-xyz/eximius";
+    license = lib.licenses.mit;
     mainProgram = "zaty";
     platforms = lib.platforms.linux;
   };

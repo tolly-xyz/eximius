@@ -1,6 +1,7 @@
 {
   "name": "zatypota",
   "description": "Drive a browser over HTTP",
+  "license": "MIT",
   "private": true,
   "version": "0.1.0",
   "type": "module",

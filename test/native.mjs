@@ -1,0 +1,133 @@
+// Exercise the two real binaries using a controlled native messaging peer.
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { endianness, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { once } from "node:events";
+
+const cli = process.env.ZATY || resolve("target/debug/zaty");
+const server = join(dirname(cli), "zaty-server");
+const base = mkdtempSync(join(tmpdir(), "zaty-native-"));
+const dir = join(base, "zatypota/profiles/test");
+const plugins = join(base, "zatypota/plugins");
+mkdirSync(plugins, {recursive: true});
+mkdirSync(join(dir, "extension/plugins"), {recursive: true});
+writeFileSync(join(plugins, "demo.js"), "// @action go\n// @arg key\n");
+const token = randomBytes(32).toString("hex");
+writeFileSync(join(dir, "token"), token, {mode: 0o600});
+const listener = createServer().listen(0, "127.0.0.1");
+await once(listener, "listening");
+const {port} = listener.address();
+listener.close();
+await once(listener, "close");
+writeFileSync(join(dir, "launch.json"), JSON.stringify({
+  port, plugins, network: false, flags: [], browser: "test", user_data_dir: dir, headless: true,
+}));
+const env = {...process.env, ZATY_PROFILE_DIR: dir, XDG_CONFIG_HOME: base,
+  XDG_DATA_HOME: base, ZATY_PROFILE: "test"};
+delete env.ZATY_TAB;
+const child = spawn(server, [], {env, stdio: ["pipe", "pipe", "inherit"]});
+const timer = setTimeout(() => child.kill(), 15000);
+function post(obj) {
+  const msg = Buffer.from(JSON.stringify(obj));
+  const size = Buffer.alloc(4);
+  size["writeUInt32" + endianness()](msg.length);
+  child.stdin.write(Buffer.concat([size, msg]));
+}
+async function* messages() {
+  let buf = Buffer.alloc(0);
+  for await (const chunk of child.stdout) {
+    buf = Buffer.concat([buf, chunk]);
+    while (buf.length >= 4) {
+      const len = buf["readUInt32" + endianness()]();
+      assert.ok(len <= 1024 * 1024);
+      if (buf.length < len + 4) break;
+      yield JSON.parse(buf.subarray(4, len + 4));
+      buf = buf.subarray(len + 4);
+    }
+  }
+}
+const it = messages();
+async function next() {
+  const {done, value} = await it.next();
+  assert.ok(!done, "native host exited");
+  return value;
+}
+const url = "http://127.0.0.1:" + port;
+const headers = {authorization: "Bearer " + token};
+const run = (...args) => promisify(execFile)(cli, args, {env, timeout: 10000});
+const request = (path, body, signal) => fetch(url + path, {
+  method: body ? "POST" : "GET", body: JSON.stringify(body), headers, signal,
+});
+const reply = (id, value) => post({id, type: "application/json", body: JSON.stringify(value), status: 200});
+try {
+  assert.deepEqual(await next(), {listening: port});
+  assert.equal((await fetch(url)).status, 401);
+  for (const h of [{origin:"https://example.org"}, {"sec-fetch-site":"cross-site"}])
+    await assert.rejects(fetch(url, {headers: {...headers, ...h}}));
+  assert.equal((await request("/tabs?timeout=0")).status, 400);
+  assert.equal((await request("/tabs/current/click", {x:2})).status, 400);
+  assert.equal((await request("/tabs", {url:"nope"})).status, 400);
+  assert.equal((await request("/tabs", {url:"x".repeat(950*1024)})).status, 413);
+  assert.equal((await request("/plugins/demo/go", {})).status, 400);
+  assert.equal((await request("/tabs/current/eval", {expression:2})).status, 400);
+  const tabs = run("tabs");
+  const first = await next();
+  assert.deepEqual(first.command, {op:"tabs"});
+  reply(first.id, [{id:9, title:"hello", url:"about:blank", current:true}]);
+  assert.equal((await tabs).stdout, "* 9  hello  about:blank\n");
+  const slow = run("eval", "work()", "--main", "--tab", "9", "--timeout", "1234");
+  const a = await next();
+  assert.equal(a.tab, "9");
+  assert.equal(a.timeout, 1234);
+  assert.deepEqual(a.command, {op:"eval",args:{expression:"work()",world:"main"}});
+  const read = run("find", "é & ?");
+  const b = await next();
+  assert.equal(b.command.args.find, "é & ?");
+  post({id:b.id,status:200,type:"text/plain",body:"found"});
+  assert.equal((await read).stdout, "found\n");
+  reply(a.id, "done");
+  assert.equal((await slow).stdout, '"done"\n');
+  const abort = new AbortController();
+  const wait = request("/tabs/current/eval", {expression:"pending()"}, abort.signal);
+  const pending = await next();
+  abort.abort();
+  await assert.rejects(wait);
+  assert.deepEqual(await next(), {id:pending.id,cancel:true});
+  const logs = run("run","demo","go","key=abc");
+  const call = await next();
+  const id = call.id;
+  assert.equal(call.command.args.logs, true);
+  const part = (body,more) => post({id,status:200,type:"application/x-ndjson",body,more});
+  part("",true);
+  for (const chunk of ['{"log":"hello"}\n\n{"val','ue":"🕷"}\n']) {
+    assert.deepEqual(await next(), {id,next:true});
+    part(chunk,true);
+  }
+  assert.deepEqual(await next(), {id,next:true});
+  part("",false);
+  assert.deepEqual(await logs, {stdout:'"🕷"\n',stderr:"hello\n"});
+  const failed = run("eval", "1").then(() => assert.fail("expected timeout"), e => e);
+  const timeout = await next();
+  post({id:timeout.id,status:504,type:"application/json",body:'{"status":504,"error":"timed out"}'});
+  assert.equal((await failed).code,124);
+  const stream = spawn(cli, ["run","demo","go","key=abc"],{env});
+  const sub = await next();
+  const send = body => post({id:sub.id,status:200,type:"application/x-ndjson",body,more:true});
+  send("");
+  await next();
+  send('{"value":1}\n');
+  await next();
+  stream.stdout.destroy();
+  assert.deepEqual(await next(), {id:sub.id,cancel:true});
+  console.log("ok    native frames, auth, validation, SDK, CLI, concurrent requests, streaming, cancellation");
+} finally {
+  clearTimeout(timer);
+  child.stdin.end();
+  child.kill();
+  rmSync(base,{recursive:true,force:true});
+}

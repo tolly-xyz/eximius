@@ -25,9 +25,6 @@ web-ext.config.ts
 *.sln
 *.sw?
 
-# zig
-zig-out
-.zig-cache
-
 # nix
 result
+/target/

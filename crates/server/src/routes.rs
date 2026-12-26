@@ -1,0 +1,213 @@
+use crate::{App, Error, Result};
+use anyhow::{bail, ensure};
+use serde_json::Value;
+use url::Url;
+use zatypota_api::*;
+use zatypota_common::{atomic, plugins};
+
+pub struct Query(Vec<(String, String)>);
+impl Query {
+    pub fn new(query: &str) -> Self {
+        Self(
+            url::form_urlencoded::parse(query.as_bytes())
+                .into_owned()
+                .collect(),
+        )
+    }
+    fn get(&self, k: &str) -> Option<String> {
+        self.0.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+    }
+    pub fn timeout(&self) -> Result<u32> {
+        self.get("timeout").map_or(Ok(30000), |s| {
+            s.parse()
+                .ok()
+                .filter(|n| (1..=600000).contains(n))
+                .ok_or_else(|| Error(400, "timeout must be 1-600000 milliseconds".into()))
+        })
+    }
+}
+fn validate_filter(f: &Filter) -> anyhow::Result<()> {
+    const TYPES: &str =
+        "document, stylesheet, image, media, font, script, fetch, websocket, eventsource, other";
+    if let Some(types) = &f.types {
+        ensure!(
+            !types.is_empty(),
+            "types must be a list with at least one type"
+        );
+        for t in types {
+            ensure!(
+                t == "all" || TYPES.split(", ").any(|v| v == t),
+                "unknown type {t}; use {TYPES} or all"
+            )
+        }
+    }
+    Ok(())
+}
+fn validate(c: &Command) -> anyhow::Result<()> {
+    use Command::*;
+    match c {
+        Open(o) => {
+            Url::parse(&o.url).map_err(|_| anyhow::anyhow!("url must be an absolute URL"))?;
+        }
+        Navigate(n) => match (&n.url, n.to.as_deref()) {
+            (Some(url), None) => {
+                Url::parse(url)?;
+            }
+            (None, Some("back" | "forward" | "reload")) => {}
+            _ => bail!("give a url or a navigation direction"),
+        },
+        Click(p) | Hover(p) => {
+            ensure!(
+                matches!(
+                    (&p.target, p.x, p.y),
+                    (Some(_), None, None) | (None, Some(_), Some(_))
+                ),
+                "give a target or x and y"
+            );
+            ensure!(
+                matches!(p.count, None | Some(1 | 2)),
+                "count must be 1 or 2"
+            );
+            ensure!(
+                matches!(p.button.as_deref(), None | Some("left" | "right")),
+                "button must be left or right"
+            )
+        }
+        Type(t) => ensure!(
+            t.clear != Some(true) || t.target.is_some(),
+            "clear needs a target"
+        ),
+        Press(p) => ensure!(!p.key.is_empty(), "key must be a string"),
+        Upload(u) => ensure!(
+            !u.files.is_empty()
+                && u.files
+                    .iter()
+                    .all(|p| std::path::Path::new(p).is_absolute()),
+            "files must be a list of absolute paths"
+        ),
+        Wait(w) => ensure!(
+            w.text.is_some() || w.selector.is_some() || w.url.is_some(),
+            "give text, selector or url"
+        ),
+        Eval(e) => ensure!(
+            matches!(e.world.as_deref(), None | Some("main" | "isolated")),
+            "world must be isolated or main"
+        ),
+        Screenshot(s) => ensure!(
+            matches!(s.format.as_str(), "png" | "jpeg"),
+            "format must be png or jpeg"
+        ),
+        Start(f) | Follow(f) => validate_filter(f)?,
+        Run(i) => {
+            if let Some(f) = &i.action.network {
+                validate_filter(f)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+fn plugin(app: &App, name: &str, action: &str, args: Value, q: &Query) -> Result<Command> {
+    let dir = &app.launch.plugins;
+    let path = dir.join(format!("{name}.js"));
+    if !plugins::valid(name) || !path.is_file() {
+        return Err(Error(404, plugins::missing(dir, &plugins::all(dir)?, name)));
+    }
+    let src = std::fs::read_to_string(path)?;
+    let p = plugins::parse(name, &src);
+    let action = plugins::action(&p, action)
+        .map_err(|e| Error(if p.error.is_some() { 422 } else { 404 }, e.to_string()))?
+        .clone();
+    plugins::check(name, &action, &args)?;
+    let script = format!("zatyPlugins[\"{name}\"] = (zaty, console) => {{\n{src}\n}};\n");
+    let dest = app.dir.join("extension/plugins").join(format!("{name}.js"));
+    if std::fs::read_to_string(&dest).ok().as_ref() != Some(&script) {
+        atomic(&dest, script)?;
+    }
+    Ok(Command::Run(Box::new(Invocation {
+        plugin: name.into(),
+        name: action.name.clone(),
+        action,
+        args,
+        tab: q.get("tab"),
+        current: q.get("current"),
+        logs: q.get("log").is_some(),
+    })))
+}
+pub fn parse(
+    app: &App,
+    method: &str,
+    path: &str,
+    q: Query,
+    bytes: &[u8],
+    timeout: u32,
+) -> Result<Request> {
+    let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
+    let body: Value = serde_json::from_slice(if bytes.is_empty() { b"{}" } else { bytes })?;
+    if !body.is_object() {
+        return Err(Error(400, "the request body must be a JSON object".into()));
+    }
+    let mut tab = None;
+    let missing = || Error(404, format!("no route for {method} {path}"));
+    let command = match (method, parts.as_slice()) {
+        ("GET", ["tabs"]) => Command::Tabs,
+        ("POST", ["tabs"]) => Command::Open(serde_json::from_value(body)?),
+        ("POST", ["plugins", name, action]) => plugin(app, name, action, body, &q)?,
+        (_, ["tabs", id, rest @ ..]) if rest.len() <= 1 => {
+            if *id != "current" && id.parse::<u32>().is_err() {
+                return Err(Error(404, format!("no tab {id}")));
+            }
+            tab = Some(id.to_string());
+            let target = q.get("target");
+            match (method, rest.first().copied().unwrap_or("")) {
+                ("GET", "") => Command::GetTab,
+                ("DELETE", "") => Command::CloseTab,
+                ("POST", "use") => Command::Use,
+                ("POST", "detach") => Command::Detach,
+                ("POST", "navigate") => Command::Navigate(serde_json::from_value(body)?),
+                ("GET", "dialog") => Command::Dialog,
+                ("POST", "dialog") => Command::Answer(serde_json::from_value(body)?),
+                ("GET", "snapshot") => Command::Snapshot(Snapshot {
+                    target,
+                    find: q.get("find"),
+                }),
+                ("GET", "text") => Command::Text(Snapshot { target, find: None }),
+                ("GET", "screenshot") => Command::Screenshot(Screenshot {
+                    format: q.get("format").unwrap_or("png".into()),
+                }),
+                ("POST", "click") => Command::Click(serde_json::from_value(body)?),
+                ("POST", "hover") => Command::Hover(serde_json::from_value(body)?),
+                ("POST", "type") => Command::Type(serde_json::from_value(body)?),
+                ("POST", "press") => Command::Press(serde_json::from_value(body)?),
+                ("POST", "select") => Command::Select(serde_json::from_value(body)?),
+                ("POST", "upload") => Command::Upload(serde_json::from_value(body)?),
+                ("POST", "scroll") => Command::Scroll(serde_json::from_value(body)?),
+                ("POST", "wait") => Command::Wait(serde_json::from_value(body)?),
+                ("POST", "eval") => Command::Eval(serde_json::from_value(body)?),
+                ("POST", "network") => Command::Start(serde_json::from_value(body)?),
+                ("GET", "network") if q.get("follow").is_some() => Command::Follow(Filter {
+                    r#match: q.get("match"),
+                    types: q
+                        .get("types")
+                        .map(|s| s.split(',').map(String::from).collect()),
+                }),
+                ("GET", "network") => Command::Network(ReadNetwork {
+                    id: q.get("id").map(|s| s.parse()).transpose()?,
+                    after: q.get("after").map(|s| s.parse()).transpose()?,
+                }),
+                ("DELETE", "network") => Command::Stop,
+                _ => return Err(missing()),
+            }
+        }
+        _ => return Err(missing()),
+    };
+    validate(&command)?;
+    Ok(Request {
+        id: 0,
+        tab,
+        timeout,
+        explicit: q.get("timeout").is_some(),
+        read: method == "GET",
+        command,
+    })
+}

@@ -78,7 +78,7 @@ zaty.actions.title = async () => {
 `zaty run example title page=about` opens the address in a tab of its own, runs the
 function there, prints the result and closes the tab. `zaty run` lists what your
 plugins can do. They can also work in a tab that's already open, or go on and print
-things as they happen: [Writing plugins](../Zatypota/plugins.md) has the details, and
+things as they happen: [Writing plugins](plugins.md) has the details, and
 `zaty run --help` prints them.
 
 Plugins run with the extension's access, so only add ones you trust. Site-specific
@@ -216,12 +216,44 @@ Anyone with a profile's token controls every site it's signed in to. The token i
 readable only by you. The server listens only on 127.0.0.1, and drops requests that
 come from web pages.
 
+## Rust client
+
+The §zatypota-client§ crate exports the generated client and shares payload
+types with the host via §zatypota-api§. Only the build tools need Progenitor.
+Use §Client::local§ to connect with a profile's token.
+
+§§§rust
+use zatypota_client::Client;
+
+async fn list(port: u16, token: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let client = Client::local(port, token)?;
+    for tab in client.tabs(None).await?.iter() {
+        println!("{}  {:?}", tab.id, tab.title);
+    }
+    Ok(())
+}
+§§§
+
+The optional timeout is in milliseconds. Use §follow§ for network events and
+§plugin_stream§ for actions that log or yield. Both expose an asynchronous stream
+of JSON records. Dropping a stream ends the subscription. Dropping a request
+stops waiting for its reply. JavaScript already executing in a page can continue.
+
 ## Development
 
-```sh
-bun run check                    # types and unit tests
-bun run test:e2e                 # drives a real browser; HEADLESS=1 needs no display
-```
+§§§sh
+npm ci
+npm run codegen
+npm run check
+ZATY="$PWD/target/debug/zaty" HEADLESS=1 npm run test:e2e
+§§§
 
-`nix develop` has everything these need. `zig build` embeds the extension from
-`.output/`, so run `bun run build:extension` after changing it.
+§nix develop§ provides the toolchain and Chromium. §npm run check§ builds
+the extension, checks TypeScript, runs the Rust tests, then tests both binaries
+against a simulated native port. §npm run test:e2e§ uses real Chromium and
+defaults to the release build. Set §BROWSER§ to choose its executable.
+
+§npm run codegen§ regenerates §Anelosimus/lib/protocol.ts§, §openapi.json§ and
+§crates/client/src/generated.rs§ from the Rust payloads and §xtask/src/routes.txt§.
+Commit those outputs. Rebuild the embedded extension with §npm run build:extension§
+before running §cargo build§ after a TypeScript change.

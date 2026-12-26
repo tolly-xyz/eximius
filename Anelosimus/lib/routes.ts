@@ -18,13 +18,7 @@ import {
   upload,
 } from "./tabs";
 
-export type Request = {
-  id: number;
-  method: string;
-  target: string;
-  body: string;
-  timeout: number;
-};
+import type { Request, Evaluate, Answer } from "./protocol";
 type Message =
   | (Request & { next?: undefined; cancel?: undefined })
   /** What comes after a reply that had `more`? */
@@ -51,20 +45,7 @@ class Raw {
   ) {}
 }
 
-type Context = {
-  query: URLSearchParams;
-  body: any;
-  timeout: number;
-  /** aborts when the request is over, whether or not it was answered */
-  signal: AbortSignal;
-  /** lifts the time limit, unless the client has set one */
-  live: () => void;
-};
-
-async function evaluate(tabId: number, { expression, world = "isolated" }: any) {
-  if (typeof expression !== "string") throw new HttpError(400, "expression must be a string");
-  if (world !== "isolated" && world !== "main")
-    throw new HttpError(400, "world must be isolated or main");
+async function evaluate(tabId: number, { expression, world = "isolated" }: Evaluate) {
   let contextId: number | undefined;
   if (world === "isolated") {
     const { frameTree } = await cdp(tabId, "Page.getFrameTree");
@@ -85,123 +66,98 @@ async function evaluate(tabId: number, { expression, world = "isolated" }: any) 
   return result.value ?? null;
 }
 
-async function screenshot(tabId: number, query: URLSearchParams) {
-  const format = query.get("format") ?? "png";
-  if (format !== "png" && format !== "jpeg")
-    throw new HttpError(400, "format must be png or jpeg");
+async function screenshot(tabId: number, format: string) {
   const { data } = await cdp(tabId, "Page.captureScreenshot", { format });
   return new Raw(`image/${format}`, data, true);
 }
 
-async function answerDialog(tabId: number, { accept, text }: any) {
+async function answerDialog(tabId: number, { accept, text }: Answer) {
   if (!openDialog(tabId)) throw new HttpError(409, "the page isn't showing a dialog");
   if (typeof accept !== "boolean") throw new HttpError(400, "accept must be true or false");
   await cdp(tabId, "Page.handleJavaScriptDialog", { accept, promptText: text });
 }
 
-/** Routes that work whatever the tab is showing. */
-async function tabRoute(method: string, tabId: number, name: string, context: Context) {
-  const { body } = context;
+/** The host owns HTTP and validation. Only the extension can check live tab state. */
+async function dispatch(
+  { command: cmd, tab: target, timeout }: Request,
+  signal: AbortSignal,
+  live: () => void,
+): Promise<unknown> {
+  switch (cmd.op) {
+    case "tabs":
+      return Promise.all((await chrome.tabs.query({})).map(describe));
+    case "open":
+      return describe(await openTab(cmd.args.url, setCurrentTab));
+    case "run": {
+      const { plugin, name, action, args, tab, current, logs } = cmd.args;
+      return runPlugin(plugin, name, action, args, {
+        tab: tab === undefined ? undefined : await findTab(tab),
+        current: () => findTab(current ?? "current"),
+        logs, signal, live,
+      });
+    }
+  }
+  const tabId = await findTab(target!);
   const tab = await getTab(tabId);
-  switch (`${method} ${name}`) {
-    case "GET ":
+  switch (cmd.op) {
+    case "get_tab":
       return describe(tab);
-    case "DELETE ":
+    case "close_tab":
       return closeTab(tabId);
-    case "POST use":
+    case "use":
       await setCurrentTab(tabId);
       return describe(tab);
-    case "POST detach":
+    case "detach":
       return void (await detach(tabId));
-    case "POST navigate":
-      return describe(await unlessDialog(tabId, () => navigate(tabId, body)));
+    case "navigate":
+      return describe(await unlessDialog(tabId, () => navigate(tabId, cmd.args)));
   }
   await checkAllowed(tab.url);
-  switch (`${method} ${name}`) {
-    case "GET dialog":
-      return { dialog: openDialog(tabId) ?? null };
-    case "POST dialog":
-      // Answering one dialog can bring up the next.
-      return act(tabId, () => answerDialog(tabId, body));
-  }
-  return unlessDialog(tabId, () => pageRoute(method, tabId, name, context));
-}
-
-/** Routes that need the page to respond. */
-async function pageRoute(method: string, tabId: number, name: string, context: Context) {
-  const { query, body, timeout } = context;
-  const target = query.get("target") ?? undefined;
-  const plain = (text: string) => new Raw("text/plain; charset=utf-8", text);
-  switch (`${method} ${name}`) {
-    case "GET snapshot":
-      return plain(
-        await callPage(tabId, ["snapshot"], { target, find: query.get("find") ?? undefined }),
-      );
-    case "GET text":
-      return plain(await callPage(tabId, ["text"], { target }));
-    case "GET screenshot":
-      return screenshot(tabId, query);
-    case "POST click":
-    case "POST hover":
-    case "POST type":
-    case "POST press":
-    case "POST select":
-    case "POST scroll":
-      return act(tabId, async () => {
-        const done = await takeTurn(tabId);
-        try {
-          if (!context.signal.aborted) await actions[name](tabId, body);
-        } finally {
-          done();
-        }
-      });
-    case "POST upload":
-      return act(tabId, () => upload(tabId, body));
-    case "POST wait":
-      return act(tabId, () => callPage(tabId, ["wait"], { ...body, timeout: timeout - 500 }));
-    case "POST eval":
-      return evaluate(tabId, body);
-    case "POST network":
-      return startCapture(tabId, body);
-    case "GET network": {
-      if (query.has("follow")) {
-        context.live();
-        const filter = { match: query.get("match") ?? undefined, types: query.get("types")?.split(",") };
-        return follow(tabId, filter, context.signal);
-      }
-      const number = (name: string) => {
-        const value = query.get(name);
-        if (value !== null && !/^\d+$/.test(value)) throw new HttpError(400, `${name} must be a number`);
-        return value === null ? undefined : Number(value);
-      };
-      const id = number("id");
-      return id === undefined ? listCapture(tabId, number("after") ?? 0) : getEntry(tabId, id);
+  if (cmd.op === "dialog") return { dialog: openDialog(tabId) ?? null };
+  if (cmd.op === "answer") return act(tabId, () => answerDialog(tabId, cmd.args));
+  return unlessDialog<unknown>(tabId, async () => {
+    const plain = (text: string) => new Raw("text/plain; charset=utf-8", text);
+    switch (cmd.op) {
+      case "snapshot":
+      case "text":
+        return plain(await callPage(tabId, [cmd.op], cmd.args));
+      case "screenshot":
+        return screenshot(tabId, cmd.args.format);
+      case "click":
+      case "hover":
+      case "type":
+      case "press":
+      case "select":
+      case "scroll":
+        return act(tabId, async () => {
+          const done = await takeTurn(tabId);
+          try {
+            if (!signal.aborted) await actions[cmd.op](tabId, cmd.args);
+          } finally {
+            done();
+          }
+        });
+      case "upload":
+        return act(tabId, () => upload(tabId, cmd.args));
+      case "wait":
+        return act(tabId, () => callPage(tabId, ["wait"], { ...cmd.args, timeout: timeout - 500 }));
+      case "eval":
+        return evaluate(tabId, cmd.args);
+      case "start":
+        return startCapture(tabId, cmd.args);
+      case "follow":
+        live();
+        return follow(tabId, cmd.args, signal);
+      case "network":
+        return cmd.args.id === undefined
+          ? listCapture(tabId, cmd.args.after ?? 0)
+          : getEntry(tabId, cmd.args.id);
+      case "stop":
+        return stopCapture(tabId);
+      default:
+        return cmd satisfies never;
     }
-    case "DELETE network":
-      return stopCapture(tabId);
-  }
-  throw new HttpError(404, `no route for ${method} /tabs/ID/${name}`);
-}
-
-async function route(method: string, path: string, context: Context): Promise<unknown> {
-  const [root, first, second, ...rest] = path.split("/").slice(1).map(decodeURIComponent);
-  if (!rest.length && root === "tabs") {
-    if (first === undefined) {
-      if (method === "GET") return Promise.all((await chrome.tabs.query({})).map(describe));
-      if (method === "POST") return describe(await openTab(context.body.url, setCurrentTab));
-    } else return tabRoute(method, await findTab(first), second ?? "", context);
-  }
-  if (!rest.length && root === "plugins" && second && method === "POST") {
-    const { body, query, signal, live } = context;
-    return runPlugin(first, second, body.action, body.args, {
-      tab: query.has("tab") ? await findTab(query.get("tab")!) : undefined,
-      current: () => findTab(query.get("current") ?? "current"),
-      logs: query.has("log"),
-      signal,
-      live,
-    });
-  }
-  throw new HttpError(404, `no route for ${method} ${path}`);
+  });
 }
 
 async function findTab(name: string): Promise<number> {
@@ -251,23 +207,12 @@ export async function handle(message: Message): Promise<(Reply & { id: number })
   return call.abort.signal.reason === CANCELLED ? undefined : { id, ...reply };
 }
 
-async function firstPart(call: Call, { method, target, body, timeout }: Request): Promise<Reply> {
-  const url = new URL(target, "http://localhost");
-  let parsed: unknown = {};
-  try {
-    if (body) parsed = JSON.parse(body);
-  } catch {
-    throw new HttpError(400, "the request body isn't valid JSON");
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
-    throw new HttpError(400, "the request body must be a JSON object");
-
+async function firstPart(call: Call, request: Request): Promise<Reply> {
   const { signal } = call.abort;
-  const late = method === "GET" ? "timed out" : "timed out; the action may still have taken effect";
-  call.timer = setTimeout(() => call.abort.abort(new HttpError(504, late)), timeout);
-  const live = () => url.searchParams.has("timeout") || clearTimeout(call.timer);
-  const context = { query: url.searchParams, body: parsed, timeout, signal, live };
-  const result = await unlessAborted(signal, route(method, url.pathname, context));
+  const late = request.read ? "timed out" : "timed out; the action may still have taken effect";
+  call.timer = setTimeout(() => call.abort.abort(new HttpError(504, late)), request.timeout);
+  const live = () => request.explicit || clearTimeout(call.timer);
+  const result = await unlessAborted(signal, dispatch(request, signal, live));
   if (isStream(result)) {
     call.parts = inParts(result);
     return { status: 200, type: "application/x-ndjson", body: "", more: true };

@@ -1,6 +1,6 @@
 /**
  * Decides where an action of a plugin runs. zaty has read the plugin's header, and
- * copied the file to the extension's plugins/ directory. Zatypota/plugins.md has the
+ * copied the file to the extension's plugins/ directory. docs/plugins.md has the
  * rules.
  */
 import { fill, isAt, isWhole, lacking, type Args } from "./address";

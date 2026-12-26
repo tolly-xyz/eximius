@@ -31,12 +31,14 @@ With Nix, on Linux. This includes Chromium:
 nix profile add git+ssh://git@github.com/tolly-xyz/eximius
 ```
 
-From source. You need Chromium, Zig 0.17 and Bun:
+To build from source, install Chromium, stable Rust, Node.js 24 and npm.
 
 ```sh
 git clone git@github.com:tolly-xyz/eximius.git
 cd eximius
-bun install && bun run build
+npm ci
+npm run build
+install -Dm755 -t ~/.local/bin target/release/zaty target/release/zaty-server
 ```
 
 This builds a single program, `zig-out/bin/zaty`. Copy it to a folder on your `PATH`.
@@ -76,16 +78,17 @@ web page
 
 1. `zaty open` starts Chromium as an ordinary process and has it load the zaty
    extension. It doesn't use a remote debugging port or WebDriver.
-2. The extension connects to zaty through native messaging, which is how browser
-   extensions talk to local programs. The browser starts a second copy of `zaty`
-   for this.
-3. That copy serves an HTTP API, protected by a token.
-4. Commands that act on a page are sent to that API as requests. The server passes
-   each one to the extension, which carries it out.
+2. The extension opens a native messaging port. Chromium starts §zaty-server§
+   using the native host manifest that §zaty open§ installed in this profile.
+3. The server listens on loopback and authenticates requests with a profile token.
+   It validates commands before forwarding them to the extension.
+4. The extension checks the live tab and the profile's allowed sites, then runs
+   the command and sends back the result.
 
-The program is written in Zig (`Zatypota/`) and the extension in TypeScript
-(`Anelosimus/`). The extension is built into the program, so there is nothing to
-install in the browser.
+The CLI and native host are separate Rust programs. The CLI uses the same
+[async Rust client](crates/client) available to other applications. The
+[HTTP API](openapi.json) also works with curl. The extension lives in
+[Anelosimus](Anelosimus) and is written in TypeScript.
 
 ## Security
 
@@ -96,4 +99,4 @@ in to. Only your user account can read the token.
 
 - [Reference](docs/reference.md): profiles, plugins, the HTTP API, recording traffic,
   what sites can detect, and development.
-- [Writing plugins](Zatypota/plugins.md)
+- [Writing plugins](docs/plugins.md)

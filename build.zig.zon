@@ -1,8 +1,0 @@
-.{
-    .name = .zatypota,
-    .version = "0.1.0",
-    .fingerprint = 0x485019b44e9c342c,
-    .minimum_zig_version = "0.17.0",
-    .dependencies = .{},
-    .paths = .{ "build.zig", "build.zig.zon", "Zatypota" },
-}

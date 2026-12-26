@@ -6,7 +6,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants, createDeflateRaw } from "node:zlib";
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync,
+  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
 import { connect } from "node:net";
@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
-const zatyPath = process.env.ZATY ?? join(root, "zig-out/bin/zaty");
+const zatyPath = process.env.ZATY ?? join(root, "target/release/zaty");
 const headless = Boolean(process.env.HEADLESS);
 const dir = mkdtempSync(join(tmpdir(), "zaty-e2e-"));
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -696,6 +696,7 @@ const tests = {
     assert.ok(at > 0 && program.indexOf("no current tab;", at + 1) < 0);
     program.write("NO CURRENT TAB;", at);
     const changed = join(dir, "zaty-changed");
+    copyFileSync(join(dirname(zatyPath), "zaty-server"), join(dir, "zaty-server"));
     writeFileSync(changed, program, { mode: 0o755 });
 
     const { browser } = JSON.parse(readFileSync(join(data, "main/launch.json"), "utf8"));

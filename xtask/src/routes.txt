@@ -1,0 +1,27 @@
+get / status - Status
+get /plugins plugins - Plugin[]
+post /plugins/{plugin}/{action} run_plugin object any tab current
+get /tabs tabs - Tab[]
+post /tabs open_tab Open Tab
+get /tabs/{tab} get_tab - Tab
+delete /tabs/{tab} close_tab - any
+post /tabs/{tab}/use use_tab - Tab
+post /tabs/{tab}/detach detach - any
+post /tabs/{tab}/navigate navigate Navigate Tab
+get /tabs/{tab}/dialog dialog - any
+post /tabs/{tab}/dialog answer Answer Tab
+get /tabs/{tab}/snapshot snapshot - text target find
+get /tabs/{tab}/text text - text target
+get /tabs/{tab}/screenshot screenshot - image format
+post /tabs/{tab}/click click Place Tab
+post /tabs/{tab}/hover hover Place Tab
+post /tabs/{tab}/type type_text TypeText Tab
+post /tabs/{tab}/press press Press Tab
+post /tabs/{tab}/select select Select Tab
+post /tabs/{tab}/upload upload Upload Tab
+post /tabs/{tab}/scroll scroll Scroll Tab
+post /tabs/{tab}/wait wait Wait Tab
+post /tabs/{tab}/eval eval Evaluate any
+post /tabs/{tab}/network start_network Filter any
+get /tabs/{tab}/network network - any id after
+delete /tabs/{tab}/network stop_network - any

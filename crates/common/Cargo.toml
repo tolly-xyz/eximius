@@ -1,0 +1,18 @@
+[package]
+name = "zatypota-common"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+zatypota-api.workspace = true
+schemars = { workspace = true, optional = true }
+ts-rs = { workspace = true, optional = true }
+
+[features]
+codegen = ["dep:schemars", "dep:ts-rs", "zatypota-api/codegen"]

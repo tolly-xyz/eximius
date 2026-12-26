@@ -20,10 +20,12 @@
       });
 
       devShells = forEachSystem (pkgs: {
-        default = pkgs.mkShellNoCC {
+        default = pkgs.mkShell {
           packages = [
-            pkgs.zig_0_17
-            pkgs.bun
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.rustfmt
+            pkgs.clippy
             pkgs.nodejs
             pkgs.chromium
           ];

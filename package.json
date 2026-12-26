@@ -6,10 +6,12 @@
   "type": "module",
   "scripts": {
     "build:extension": "wxt build && tar -cf .output/extension.tar -C .output/chrome-mv3 .",
-    "build": "bun run build:extension && zig build -Doptimize=ReleaseSafe",
-    "check": "bun run build:extension && tsc --noEmit && zig build check test",
+    "build": "npm run build:extension && cargo build --release --locked",
+    "check": "npm run build:extension && tsc --noEmit && cargo test --workspace --locked && npm run test:native",
     "test:e2e": "node test/e2e.mjs",
-    "postinstall": "wxt prepare"
+    "postinstall": "wxt prepare",
+    "codegen": "cargo run --locked -p zatypota-xtask",
+    "test:native": "cargo build --locked && node test/native.mjs"
   },
   "dependencies": {
     "solid-js": "^1.9.5"

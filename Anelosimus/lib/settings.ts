@@ -1,7 +1,8 @@
+import type { Extension } from "./protocol";
 import { HttpError } from "./errors";
 
 // Written next to the extension by zaty.
-const settings: Promise<{ sites: string[] }> = fetch(
+const settings: Promise<Extension> = fetch(
   chrome.runtime.getURL("settings.json"),
 ).then((response) => response.json());
 

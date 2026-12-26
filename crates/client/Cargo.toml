@@ -1,0 +1,15 @@
+[package]
+name = "zatypota-client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-stream.workspace = true
+futures-util.workspace = true
+progenitor-client.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+zatypota-api.workspace = true

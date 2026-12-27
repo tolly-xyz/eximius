@@ -159,6 +159,14 @@ export async function recording(tabId: number, flush: boolean, signal: AbortSign
   return capture.id;
 }
 
+// A cancel can arrive after start/open has replied and the call is gone.
+// Only undo the recording created by that call, never a later replacement.
+export function cancelSaved(id: number) {
+  for (const capture of saved.values()) {
+    if (capture.id === id) return stop(capture.tabId, capture);
+  }
+}
+
 export function stopSaved(tabId: number) {
   const capture = saved.get(tabId);
   if (capture) stop(tabId, capture);

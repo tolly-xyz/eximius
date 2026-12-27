@@ -171,7 +171,7 @@ struct Entry {
     binary: bool,
 }
 
-pub fn network(value: Value, id: Option<u32>, after: Option<u64>) -> Result<()> {
+pub fn network(value: Value, id: Option<u32>, after: Option<u32>) -> Result<()> {
     if let Some(id) = id {
         let response: Body = serde_json::from_value(value)?;
         if let Some(why) = response.missing {

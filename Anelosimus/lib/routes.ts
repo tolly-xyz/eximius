@@ -1,6 +1,6 @@
 import { cdp, detach, openDialog, unlessDialog } from "./debugger";
 import { ANSWERED, HttpError, unlessAborted, waitTimeout } from "./errors";
-import { recording, requireNetwork, start, stopSaved } from "./traffic";
+import { cancelSaved, recording, requireNetwork, start, stopSaved } from "./traffic";
 import { callPage } from "./page";
 import { runPlugin } from "./plugins";
 import { takeTurn, type Line } from "./runs";
@@ -226,7 +226,11 @@ export const cancelAll = () => [...calls.keys()].forEach((id) => finish(id, CANC
 /** Does what the host asks, and gives the reply or the next part of it. */
 export async function handle(message: Message): Promise<(Reply & { id: number }) | undefined> {
   const { id } = message;
-  if (message.cancel) return void finish(id, CANCELLED);
+  if (message.cancel) {
+    finish(id, CANCELLED);
+    cancelSaved(id);
+    return;
+  }
   if (!message.next) calls.set(id, { abort: new AbortController() });
   const call = calls.get(id);
   if (!call) return; // it was cancelled

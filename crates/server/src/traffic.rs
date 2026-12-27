@@ -22,7 +22,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 const LIMIT: usize = 32 * 1024 * 1024;
 
@@ -151,17 +151,21 @@ struct LogEvent {
 }
 
 enum Input {
-    Order(Order),
+    Order(Order, OwnedSemaphorePermit),
     Event(Event, LogEvent),
     Ended,
     Overloaded,
 }
 
-const ORDER_CAPACITY: usize = 256;
+// A single page load can send hundreds of claims while NetLog drains.
+// Bound both the number of messages and their combined native wire size.
+const ORDER_CAPACITY: usize = 4096;
+const ORDER_BYTES: u32 = 32 * 1024 * 1024;
 
 pub struct Traffic {
     pub push: Push,
     orders: Option<mpsc::Sender<Input>>,
+    budget: Arc<Semaphore>,
 }
 
 impl Traffic {
@@ -188,7 +192,7 @@ impl Traffic {
         std::thread::spawn(move || {
             while let Some(input) = rx.blocking_recv() {
                 match input {
-                    Input::Order(o) => log.order(o),
+                    Input::Order(o, _bytes) => log.order(o),
                     Input::Event(name, e) => log.event(name, &e),
                     Input::Ended => log.ended(),
                     Input::Overloaded => {
@@ -224,21 +228,23 @@ impl Traffic {
         Self {
             push,
             orders: Some(orders),
+            budget: Arc::new(Semaphore::new(ORDER_BYTES as usize)),
         }
     }
 
-    pub fn order(&mut self, order: Order) {
+    pub fn order(&mut self, order: Order, bytes: u32) {
         let Some(tx) = &self.orders else { return };
         // We are the sole producer. Reserve the final slot to signal overload
         // in order, without confusing a normal native disconnect with failure.
         // Skipping a claim could attach a later response to the wrong tab.
-        let full = tx.capacity() <= 1;
-        let input = if full {
-            Input::Overloaded
+        if tx.capacity() > 1
+            && let Ok(permit) = self.budget.clone().try_acquire_many_owned(bytes)
+        {
+            if tx.try_send(Input::Order(order, permit)).is_err() {
+                self.orders = None;
+            }
         } else {
-            Input::Order(order)
-        };
-        if tx.try_send(input).is_err() || full {
+            let _ = tx.try_send(Input::Overloaded);
             self.orders = None;
         }
     }
@@ -1114,17 +1120,36 @@ mod tests {
         let count = ORDER_CAPACITY as u64;
         // The worker queue is full and the relay cannot run until we yield.
         for id in 0..count {
-            traffic.order(Order::Sync(id));
+            traffic.order(Order::Sync(id), 64);
         }
         assert!(traffic.orders.is_some());
-        traffic.order(Order::Sync(count));
+        traffic.order(Order::Sync(count), 64);
         assert!(traffic.orders.is_none());
         assert!(matches!(rx.recv().await, Some(Input::Ended)));
         for expected in 0..count {
             assert!(
-                matches!(rx.recv().await, Some(Input::Order(Order::Sync(id))) if id == expected)
+                matches!(rx.recv().await, Some(Input::Order(Order::Sync(id), _)) if id == expected)
             );
         }
+        assert!(matches!(rx.recv().await, Some(Input::Overloaded)));
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn order_byte_budget_is_reusable_and_bounds_large_bursts() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut traffic = Traffic::with_inbox(Push::default(), tx);
+        traffic.order(Order::Sync(1), ORDER_BYTES);
+        assert!(matches!(
+            rx.recv().await,
+            Some(Input::Order(Order::Sync(1), _))
+        ));
+        traffic.order(Order::Sync(2), ORDER_BYTES);
+        traffic.order(Order::Sync(3), 1);
+        assert!(matches!(
+            rx.recv().await,
+            Some(Input::Order(Order::Sync(2), _))
+        ));
         assert!(matches!(rx.recv().await, Some(Input::Overloaded)));
         assert!(rx.recv().await.is_none());
     }

@@ -81,14 +81,16 @@ settings.with_replacement(stringify!($t),concat!("zatypota_api::",stringify!($t)
             let schema = match k {
                 "format" if id == "screenshot" => schema("ImageFormat"),
                 "timeout" => json!({"type":"integer","minimum":1,"maximum":600000}),
-                "id" | "after" => json!({"type":"integer","minimum":0}),
+                "id" | "after" => {
+                    json!({"type":"integer","format":"uint32","minimum":0,"maximum":u32::MAX})
+                }
                 _ => json!({"type":"string"}),
             };
             params.push(json!({"in":"query","name":k,"schema":schema}));
         }
         let mut op = json!({"operationId":id,"parameters":params,"responses":{"200":{"description":"Success"},"400":{"description":"Request failed","content":{"application/json":{"schema":schema("ApiError")}}}}});
         for code in [
-            "401", "403", "404", "409", "413", "422", "500", "502", "504",
+            "401", "403", "404", "409", "413", "422", "500", "502", "503", "504",
         ] {
             op["responses"][code] = op["responses"]["400"].clone();
         }

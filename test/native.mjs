@@ -159,6 +159,13 @@ try {
   assert.equal(entry.command.args.id, 1);
   reply(entry.id, {id:1,body:"{}"});
   assert.equal((await readBody).stdout, "{}\n");
+  // The generated client must decode overload errors as ApiError.
+  const busy = run("tabs").then(() => assert.fail("expected overload"), e => e);
+  const blocked = await next();
+  post({id:blocked.id,status:503,type:"application/json",body:'{"status":503,"error":"too many active browser requests"}'});
+  const error = await busy;
+  assert.equal(error.code, 1);
+  assert.equal(error.stderr, "error: too many active browser requests\n");
   const slow = run("eval", "work()", "--main", "--tab", "9", "--timeout", "1234");
   const a = await next();
   assert.equal(a.tab, "9");

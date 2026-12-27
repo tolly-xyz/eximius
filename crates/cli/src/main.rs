@@ -418,9 +418,7 @@ async fn run() -> Result<()> {
                     return output::stream(stream, true).await;
                 }
                 Network::Show { number, after } => {
-                    let data = client
-                        .network(current, after, number.map(u64::from), timeout)
-                        .await?;
+                    let data = client.network(current, after, number, timeout).await?;
                     output::network(data.into_inner(), number, after)?;
                 }
             }

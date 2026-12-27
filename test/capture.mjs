@@ -60,7 +60,13 @@ const replies = [];
 let receive, onResponse;
 const stub = { addListener() {}, hasListener: () => false };
 const detach = [];
+let heldReply, ended;
 const send = (message) => {
+  if (message.id && heldReply) {
+    heldReply.resolve(message);
+    return;
+  }
+  if (message.traffic?.end) ended?.resolve(message.traffic.end.id);
   if (message.id) replies.push(message);
   const body = Buffer.from(JSON.stringify(message));
   const header = Buffer.alloc(4);
@@ -134,8 +140,9 @@ globalThis.chrome = {
   },
 };
 const url = "http://127.0.0.1:" + port + "/tabs/1/network";
-const request = (params = "", method = "GET", body) =>
+const request = (params = "", method = "GET", body, signal) =>
   http(url + params, {
+    signal,
     method,
     body: JSON.stringify(body),
     headers: { authorization: "Bearer " + token },
@@ -166,8 +173,8 @@ try {
     }
   });
   await listening.promise;
-  const open = (path, capture) => http("http://127.0.0.1:" + port + "/tabs", {
-    method: "POST", headers: { authorization: "Bearer " + token },
+  const open = (path, capture, signal) => http("http://127.0.0.1:" + port + "/tabs", {
+    method: "POST", signal, headers: { authorization: "Bearer " + token },
     body: JSON.stringify({ url: "https://example.test/" + path, capture }),
   });
   assert.equal((await open("landing", { types: ["invalid"] })).status, 400);
@@ -186,10 +193,15 @@ try {
 
   const start = await request("", "POST", { match: "first" });
   assert.equal(start.status, 200);
+  const zero = await request("?id=0");
+  assert.equal(zero.status, 404);
+  assert.equal((await zero.json()).error, "there's no 0");
   const a = await request("?follow&match=first");
   const b = await request("?follow&match=second");
   assert.equal(a.status, 200);
   assert.equal(b.status, 200);
+  // A page full of unrelated assets can arrive before the next NetLog flush.
+  for (let i = 0; i < 400; i++) emit(1000 + i, "asset" + i, "ignored", 2, "image");
   emit(2, "first", "wrong tab", 2);
   emit(3, "first", "first response");
   emit(4, "second", "second response");
@@ -242,6 +254,25 @@ try {
   assert.ok(native.some((msg) => msg.cancel && msg.id === cancelledId));
   assert.ok(native.every((msg) => !msg.next && !msg.traffic?.body));
   assert.ok(replies.filter((msg) => msg.capture).every((msg) => msg.body === ""));
+  // Disconnect after the extension finished the call but before Rust has
+  // received its answer. Both paths must release the saved recording.
+  for (const begin of [
+    signal => request("", "POST", {}, signal),
+    signal => open("late", {}, signal),
+  ]) {
+    heldReply = Promise.withResolvers();
+    ended = Promise.withResolvers();
+    const controller = new AbortController();
+    const pending = begin(controller.signal);
+    const answer = await heldReply.promise;
+    heldReply = undefined;
+    assert.equal(answer.status, 200);
+    controller.abort();
+    await assert.rejects(pending, {name: "AbortError"});
+    assert.equal(await ended.promise, answer.id);
+    assert.ok(native.some(m => m.cancel && m.id === answer.id));
+    send(answer); // The late reply must be harmless.
+  }
   console.log("ok    native capture readiness, attribution, filtered streams, cursors, detach and timeout");
 } finally {
   clearTimeout(deadline);

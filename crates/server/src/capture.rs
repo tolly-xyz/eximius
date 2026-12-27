@@ -283,7 +283,7 @@ impl Capture {
             let Some(e) = entry else {
                 return Err(Error(
                     StatusCode::NOT_FOUND,
-                    if u64::from(id) <= last {
+                    if id > 0 && u64::from(id) <= last {
                         format!("{id} had to make room for newer ones")
                     } else {
                         format!("there's no {id}")

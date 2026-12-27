@@ -129,5 +129,16 @@ await flush();
 await receive({ traffic: { synced: marker(), line: 5 } });
 await resumed;
 assert.equal(sent.at(-1).status, 200);
+// A late cancellation for a replaced recording cannot stop its successor.
+const replacement = request(14, "start");
+await flush();
+await receive({ traffic: { synced: marker(), line: 6 } });
+await replacement;
+await receive({ id: 13, cancel: true });
+assert.equal(mode().recording, true);
+await request(15, "network", { id: 1 });
+assert.equal(sent.at(-1).capture, 14);
+await receive({ id: 14, cancel: true });
+assert.equal(mode().recording, false);
 clock.reset();
 console.log("ok    extension capture cancellation and wait deadlines");

@@ -33,6 +33,7 @@ fn invalid_network_options_fail_before_launching() {
         &["stop", "extra"],
         &["show", "--type", "fetch"],
         &["show", "--after", "oops"],
+        &["show", "--after", "4294967296"],
         &["show", "-1"],
     ] {
         let result = Command::new(env!("CARGO_BIN_EXE_zaty"))

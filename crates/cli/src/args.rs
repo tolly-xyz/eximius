@@ -263,7 +263,7 @@ pub enum Network {
     Show {
         number: Option<u32>,
         #[arg(long)]
-        after: Option<u64>,
+        after: Option<u32>,
     },
     Stop,
     #[command(after_help = CAPTURE_WARNING)]

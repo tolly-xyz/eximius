@@ -127,7 +127,7 @@ fn read_loop(pending: Pending, mut traffic: Option<Traffic>) -> anyhow::Result<(
         } else if let Some(t) = &mut traffic
             && let Ok(message) = serde_json::from_slice::<TrafficMessage>(&buf)
         {
-            t.order(message.traffic);
+            t.order(message.traffic, len as u32);
         } else {
             eprintln!("ignoring invalid native message ({len} bytes)");
         }

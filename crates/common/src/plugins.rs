@@ -59,7 +59,7 @@ fn line(actions: &mut Vec<Action>, text: &str) -> Result<()> {
         return Ok(());
     }
     if tag == "@network" {
-        bail!("@network was removed. use zaty network follow from the caller")
+        bail!("@network was removed. Use zaty network follow from the caller")
     }
     if tag != "@arg" {
         return Ok(());

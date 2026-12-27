@@ -141,7 +141,7 @@ unmet, the server returns 504 and `zaty wait` exits with status 124.
 | Request | Body or query |
 | --- | --- |
 | `GET /tabs` | |
-| `POST /tabs` | `url` and optional `capture` filter. opens a new window and selects the tab |
+| `POST /tabs` | `url` and optional `capture` filter. Opens a new window and selects the tab |
 | `GET`, `DELETE /tabs/ID` | |
 | `POST /tabs/ID/use` | makes it the current tab |
 | `POST /tabs/ID/navigate` | `url`, or `to`: `back`, `forward`, `reload` |

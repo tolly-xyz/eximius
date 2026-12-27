@@ -7,7 +7,7 @@ import { fill, isAt, isWhole, lacking, type Args } from "./address";
 import { unlessDialog } from "./debugger";
 import { ANSWERED, HttpError } from "./errors";
 import { whatIsIn } from "./page";
-import { run } from "./runs";
+import { run, type Progress } from "./runs";
 import { checkAllowed } from "./settings";
 import { closeTab, getTab, openTab } from "./tabs";
 
@@ -28,10 +28,12 @@ export async function runPlugin(
     current: () => Promise<number>;
     signal: AbortSignal;
     logs: boolean;
+    progress?: Progress;
     live: () => void;
   },
 ) {
-  const { signal } = options;
+  const { signal, progress } = options;
+  signal.throwIfAborted();
 
   if (tab === undefined && address && isWhole(address, args)) {
     const url = fill(address, args);
@@ -41,6 +43,7 @@ export async function runPlugin(
       if (signal.aborted) close();
       signal.throwIfAborted();
       signal.addEventListener("abort", close);
+      progress?.(id, false);
     });
     const page = await whatIsIn(id!);
     if (new URL(page.url).origin !== new URL(url).origin)
@@ -62,6 +65,7 @@ export async function runPlugin(
   };
   // Twice, because nothing can run in some pages, and others may just be changing.
   await check((await getTab(tabId)).url || "about:blank");
+  progress?.(tabId, false);
   const page = await unlessDialog(tabId, () => whatIsIn(tabId));
   await check(page.url);
   const note = tab === undefined ? `in the current tab, ${page.url}` : undefined;

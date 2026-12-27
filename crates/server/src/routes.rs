@@ -20,18 +20,20 @@ impl Query {
         self.0.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
     }
 
-    pub fn timeout(&self) -> Result<u32> {
-        self.get("timeout").map_or(Ok(30000), |s| {
-            s.parse()
-                .ok()
-                .filter(|n| (1..=600000).contains(n))
-                .ok_or_else(|| {
-                    Error(
-                        StatusCode::BAD_REQUEST,
-                        "timeout must be 1-600000 milliseconds".into(),
-                    )
-                })
-        })
+    pub fn timeout(&self) -> Result<Option<u32>> {
+        self.get("timeout")
+            .map(|s| {
+                s.parse()
+                    .ok()
+                    .filter(|n| (1..=600000).contains(n))
+                    .ok_or_else(|| {
+                        Error(
+                            StatusCode::BAD_REQUEST,
+                            "timeout must be 1-600000 milliseconds".into(),
+                        )
+                    })
+            })
+            .transpose()
     }
 }
 
@@ -91,11 +93,17 @@ fn valid_tab(id: &str) -> bool {
         || (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<u32>().is_ok())
 }
 
-fn plugin(app: &App, name: &str, action: &str, args: Value, q: &Query) -> Result<Command> {
-    for key in ["tab", "current"] {
-        if let Some(id) = q.get(key)
-            && !valid_tab(&id)
-        {
+fn plugin(
+    app: &App,
+    name: &str,
+    action: &str,
+    args: Value,
+    tab: Option<String>,
+    current: Option<String>,
+    logs: bool,
+) -> Result<Command> {
+    for id in [&tab, &current].into_iter().flatten() {
+        if !valid_tab(id) {
             return Err(Error(StatusCode::NOT_FOUND, format!("no tab {id}")));
         }
     }
@@ -137,9 +145,9 @@ fn plugin(app: &App, name: &str, action: &str, args: Value, q: &Query) -> Result
         name: action.name.clone(),
         action,
         args,
-        tab: q.get("tab"),
-        current: q.get("current"),
-        logs: q.get("log").is_some(),
+        tab,
+        current,
+        logs,
     })))
 }
 
@@ -174,7 +182,15 @@ pub fn parse(
     let command = match (method, parts.as_slice()) {
         ("GET", ["tabs"]) => Command::Tabs,
         ("POST", ["tabs"]) => Command::Open(serde_json::from_value(body)?),
-        ("POST", ["plugins", name, action]) => plugin(app, name, action, body, &q)?,
+        ("POST", ["plugins", name, action]) => plugin(
+            app,
+            name,
+            action,
+            body,
+            q.get("tab"),
+            q.get("current"),
+            q.get("log").is_some(),
+        )?,
         (_, ["tabs", id, rest @ ..]) if rest.len() <= 1 => {
             if !valid_tab(id) {
                 return Err(Error(StatusCode::NOT_FOUND, format!("no tab {id}")));
@@ -231,9 +247,66 @@ pub fn parse(
     Ok(Request {
         id: 0,
         tab,
-        timeout,
+        timeout: Some(timeout),
+        background: false,
         explicit: q.get("timeout").is_some(),
         read: method == "GET",
         command,
     })
+}
+
+pub fn job(
+    app: &App,
+    submission: JobSubmission,
+    timeout: Option<u32>,
+) -> Result<(Request, JobKind, String)> {
+    let (tab, command, kind, label) = match submission {
+        JobSubmission::Eval {
+            tab,
+            expression,
+            world,
+        } => {
+            let tab = tab.unwrap_or_else(|| "current".into());
+            if !valid_tab(&tab) {
+                return Err(Error(StatusCode::NOT_FOUND, format!("no tab {tab}")));
+            }
+            (
+                Some(tab),
+                Command::Eval(Evaluate { expression, world }),
+                JobKind::Eval,
+                "eval".into(),
+            )
+        }
+        JobSubmission::Plugin {
+            plugin: name,
+            action,
+            args,
+            tab,
+            current,
+        } => {
+            let command = plugin(
+                app,
+                &name,
+                &action,
+                Value::Object(args),
+                tab,
+                current,
+                false,
+            )?;
+            (None, command, JobKind::Plugin, format!("{name}/{action}"))
+        }
+    };
+    Ok((
+        Request {
+            id: 0,
+            tab,
+            command,
+            timeout,
+            explicit: timeout.is_some(),
+            background: true,
+            read: false,
+        },
+        kind,
+        label,
+    ))
 }

@@ -78,3 +78,19 @@ zaty run chat listen room=17 --timeout 60000 | head -n 1    # the next message
 ```
 
 If the time runs out first, you get an error instead.
+
+## Background jobs
+
+For a single JSON value, use `id=$(zaty eval --background 'document.title')` or
+`id=$(zaty run --background PLUGIN ACTION NAME=VALUE)`. Keep generators in the
+foreground. A plugin that uses real input holds the tab's mouse and keyboard
+until it ends.
+
+Use `zaty jobs` to list summaries, `zaty jobs show "$id"` for details and
+`zaty jobs follow "$id"` for updates. Jobs have no deadline unless you set
+`--timeout MS` at submission. `zaty jobs wait "$id" --timeout 5000` limits only
+your wait. Read the value or failure with `zaty jobs result "$id"`.
+
+Disconnecting leaves jobs running. `zaty jobs cancel "$id"` signals a plugin's
+`AbortSignal` and relies on its cooperation. For an already dispatched eval it
+only stops waiting. A host restart clears jobs (404).

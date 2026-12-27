@@ -64,6 +64,11 @@ settings.with_replacement(stringify!($t),concat!("zatypota_api::",stringify!($t)
         Filter,
         Argument,
         Action,
+        JobSubmission,
+        JobState,
+        JobKind,
+        JobSummary,
+        JobDetail,
         Plugin
     );
     let mut doc = json!({"openapi":"3.0.3","info":{"title":"Zatypota","version":env!("CARGO_PKG_VERSION")},"paths":{},"security":[{"token":[]}],"components":{"schemas":generator.definitions(),"securitySchemes":{"token":{"type":"http","scheme":"bearer"}}}});
@@ -77,7 +82,8 @@ settings.with_replacement(stringify!($t),concat!("zatypota_api::",stringify!($t)
         {
             params.push(json!({"in":"path","name":k,"required":true,"schema":{"type":"string"}}));
         }
-        for k in fields.chain(["timeout"]) {
+        let timed = path.starts_with("/tabs") || matches!(id, "run_plugin" | "submit_job");
+        for k in fields.chain(timed.then_some("timeout")) {
             let schema = match k {
                 "format" if id == "screenshot" => schema("ImageFormat"),
                 "timeout" => json!({"type":"integer","minimum":1,"maximum":600000}),
@@ -90,7 +96,7 @@ settings.with_replacement(stringify!($t),concat!("zatypota_api::",stringify!($t)
         }
         let mut op = json!({"operationId":id,"parameters":params,"responses":{"200":{"description":"Success"},"400":{"description":"Request failed","content":{"application/json":{"schema":schema("ApiError")}}}}});
         for code in [
-            "401", "403", "404", "409", "413", "422", "500", "502", "503", "504",
+            "401", "403", "404", "409", "413", "422", "429", "500", "502", "503", "504",
         ] {
             op["responses"][code] = op["responses"]["400"].clone();
         }
@@ -100,6 +106,9 @@ settings.with_replacement(stringify!($t),concat!("zatypota_api::",stringify!($t)
         }
         let response = &mut op["responses"]["200"];
         response["content"] = match output {
+            "ndjson" => {
+                json!({"application/x-ndjson":{"schema":{"type":"string","format":"binary"}}})
+            }
             "text" => json!({"text/plain":{"schema":{"type":"string","format":"binary"}}}),
             "image" => {
                 json!({"image/png":{"schema":{"type":"string","format":"binary"}},"image/jpeg":{"schema":{"type":"string","format":"binary"}}})
@@ -139,6 +148,10 @@ settings.with_replacement(stringify!($t),concat!("zatypota_api::",stringify!($t)
     )?;
     // Progenitor expects one successful response type. The streaming methods
     // use the same HTTP client and handle NDJSON incrementally.
+    doc["paths"]
+        .as_object_mut()
+        .unwrap()
+        .remove("/jobs/{id}/follow");
     for item in doc["paths"].as_object_mut().unwrap().values_mut() {
         for op in item.as_object_mut().unwrap().values_mut() {
             let content = op["responses"]["200"]["content"].as_object_mut().unwrap();

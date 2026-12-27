@@ -308,7 +308,9 @@ pub struct Request {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub tab: Option<String>,
-    pub timeout: u32,
+    pub timeout: Option<u32>,
+    #[serde(default)]
+    pub background: bool,
     pub explicit: bool,
     pub read: bool,
     pub command: Command,
@@ -344,4 +346,76 @@ pub enum Command {
     Follow(Filter),
     Stop,
     Run(Box<Invocation>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum JobSubmission {
+    Eval {
+        tab: Option<String>,
+        expression: String,
+        world: Option<World>,
+    },
+    Plugin {
+        plugin: String,
+        action: String,
+        #[serde(default)]
+        args: serde_json::Map<String, serde_json::Value>,
+        tab: Option<String>,
+        current: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum JobKind {
+    Eval,
+    Plugin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum JobState {
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl JobState {
+    pub fn terminal(self) -> bool {
+        !matches!(self, Self::Pending | Self::Running)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema))]
+pub struct JobSummary {
+    pub id: String,
+    pub kind: JobKind,
+    pub label: String,
+    pub state: JobState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<u32>,
+    /// Unix time in milliseconds, as for started_at and finished_at.
+    pub created_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_status: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema))]
+pub struct JobDetail {
+    #[serde(flatten)]
+    pub summary: JobSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ApiError>,
 }

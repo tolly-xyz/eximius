@@ -12,6 +12,7 @@ type Message = {
   error?: string;
   status?: number;
   started?: true;
+  running?: true;
   done?: true;
 };
 
@@ -19,7 +20,7 @@ type Message = {
  * Runs in the page. The port is what ties the two sides together: it closes if
  * the page goes away, whatever the reason, and closing it stops the action.
  */
-function perform(run: string, plugin: string, action: string, args: object) {
+function perform(run: string, plugin: string, action: string, args: object, background: boolean) {
   const { zaty, zatyPlugins } = globalThis as any;
   const port = chrome.runtime.connect({ name: run });
   const abort = new AbortController();
@@ -45,9 +46,21 @@ function perform(run: string, plugin: string, action: string, args: object) {
     if (typeof start !== "function") throw new Error(`${plugin}.js has no zaty.actions.${action}`);
     const result = start(args, { signal: abort.signal });
     if (typeof result?.next !== "function") { // it isn't a generator
+      if (background) send({ running: true });
       const value = (await result) ?? null;
       for (const forgotten of unfinished) throw forgotten;
+      if (background) {
+        const json = JSON.stringify(value);
+        if (json === undefined)
+          return send({ error: "the action didn't return a JSON value", status: 422 });
+        if (new TextEncoder().encode(json).byteLength > (4 << 20))
+          return send({ error: "job output exceeds 4 MiB", status: 413 });
+      }
       return send({ value, done: true });
+    }
+    if (background) {
+      fail(new Error(`generators require POST /plugins/${plugin}/${action}`));
+      return;
     }
     who.live = true;
     send({ started: true });
@@ -122,6 +135,7 @@ export async function input<T>(tabId: number, who: Who, work: () => Promise<T>):
   }
 }
 
+export type Progress = (tabId: number, running: boolean) => void;
 export type Line = { value: unknown } | { log: string };
 
 /**
@@ -133,7 +147,8 @@ export async function run(
   plugin: string,
   action: string,
   args: object,
-  { signal, note, logs, live }: {
+  { signal, note, logs, live, progress }: {
+    progress?: Progress;
     signal: AbortSignal;
     /** something to log first */
     note?: string;
@@ -155,6 +170,7 @@ export async function run(
   const messages: Message[] = [];
   let news = Promise.withResolvers<void>();
   const tell = (message: Message) => {
+    if (message.running) return progress?.(page.tabId, true);
     if (message.started) live();
     if (message.done || message.error !== undefined) over();
     if (message.log === undefined || logs) messages.push(message);
@@ -183,7 +199,7 @@ export async function run(
   await unlessDialog(page.tabId, async () => {
     await inject(page, { files: ["page.js"] });
     await inject(page, { files: [`plugins/${plugin}.js`] });
-    await inject(page, { func: perform, args: [name, plugin, action, args] });
+    await inject(page, { func: perform, args: [name, plugin, action, args, !!progress] });
   });
 
   const first = await take();

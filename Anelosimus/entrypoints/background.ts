@@ -21,7 +21,9 @@ export default defineBackground(() => {
         listening = true;
         connected(port, message.listening, message.push);
       } else {
-        const response = await handle(message);
+        const response = await handle(message, (tabId, running) => {
+          if (native === port) port.postMessage({ id: message.id, progress: { tabId, running } });
+        });
         // The host may have gone away in the meantime.
         if (!response || native !== port) return;
         try {

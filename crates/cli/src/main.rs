@@ -3,9 +3,9 @@ mod args;
 mod launch;
 mod output;
 use anyhow::{Context, Result, bail, ensure};
-use args::{Browser, Cli, Dialog, Local, Network};
+use args::{Browser, Cli, Dialog, Jobs, Local, Network};
 use clap::FromArgMatches;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     env, fs,
     io::{self, Read, Write},
@@ -72,6 +72,49 @@ fn type_text(target: Option<String>, options: args::TextInput) -> Result<TypeTex
         secret: Some(options.secret),
         submit: Some(options.submit),
     })
+}
+
+async fn jobs(
+    client: &zatypota_client::Client,
+    action: Option<Jobs>,
+    timeout: Option<u64>,
+) -> Result<()> {
+    use futures_util::StreamExt;
+    let value = match action {
+        None => serde_json::to_value(client.jobs().await?.into_inner())?,
+        Some(Jobs::Show { id }) => serde_json::to_value(client.job(&id).await?.into_inner())?,
+        Some(Jobs::Result { id }) => client.job_result(&id).await?.into_inner(),
+        Some(Jobs::Cancel { id }) => {
+            serde_json::to_value(client.cancel_job(&id).await?.into_inner())?
+        }
+        Some(Jobs::Follow { id }) => {
+            return output::stream(client.follow_job(&id).await?, false).await;
+        }
+        Some(Jobs::Wait { id }) => {
+            let wait = async {
+                let mut events = std::pin::pin!(client.follow_job(&id).await?);
+                while let Some(event) = events.next().await {
+                    let summary = event?["job"].take();
+                    if serde_json::from_value::<JobState>(summary["state"].clone())?.terminal() {
+                        return Ok(summary);
+                    }
+                }
+                bail!("job follow ended before completion")
+            };
+            match timeout {
+                Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), wait)
+                    .await
+                    .map_err(|_| {
+                        StreamError::Remote(ApiError {
+                            status: 504,
+                            error: "timed out waiting for job".into(),
+                        })
+                    })??,
+                None => wait.await?,
+            }
+        }
+    };
+    output::line(value.to_string().as_bytes())
 }
 
 async fn run() -> Result<()> {
@@ -373,7 +416,25 @@ async fn run() -> Result<()> {
                 )
                 .await?
         }
-        Browser::Eval { expression, main } => {
+        Browser::Jobs { action } => return jobs(&client, action, cli.timeout).await,
+        Browser::Eval {
+            expression,
+            main,
+            background,
+        } => {
+            if background {
+                let job = JobSubmission::Eval {
+                    expression,
+                    world: main.then_some(World::Main),
+                    tab: chosen,
+                };
+                writeln!(
+                    io::stdout(),
+                    "{}",
+                    client.submit_job(timeout, &job).await?.id
+                )?;
+                return Ok(());
+            }
             let result = client
                 .eval(
                     current,
@@ -428,6 +489,7 @@ async fn run() -> Result<()> {
             plugin,
             action,
             args: pairs,
+            background,
         } => {
             let plugin = plugin.context("missing plugin")?;
             let action = action.context("missing action")?;
@@ -435,7 +497,7 @@ async fn run() -> Result<()> {
                 plugins::valid(&plugin) && plugins::valid(&action),
                 "invalid plugin or action"
             );
-            let mut args = json!({});
+            let mut args = serde_json::Map::new();
             let mut read = false;
             for pair in pairs {
                 let (key, value) = pair
@@ -445,15 +507,32 @@ async fn run() -> Result<()> {
                     ensure!(!read, "only one argument can come from stdin");
                     read = true;
                 }
-                args[key] = Value::String(input(value)?);
+                args.insert(key.into(), Value::String(input(value)?));
+            }
+            let pin = explicit.then_some(tab.as_str());
+            let fallback = (!explicit && chosen.is_some()).then_some(tab.as_str());
+            if background {
+                let job = JobSubmission::Plugin {
+                    plugin,
+                    action,
+                    args,
+                    tab: pin.map(String::from),
+                    current: fallback.map(String::from),
+                };
+                writeln!(
+                    io::stdout(),
+                    "{}",
+                    client.submit_job(timeout, &job).await?.id
+                )?;
+                return Ok(());
             }
             let stream = client
                 .plugin_stream(
                     &plugin,
                     &action,
-                    &args,
-                    explicit.then_some(tab.as_str()),
-                    (!explicit && chosen.is_some()).then_some(tab.as_str()),
+                    &Value::Object(args),
+                    pin,
+                    fallback,
                     timeout.map(NonZeroU64::get),
                 )
                 .await?;

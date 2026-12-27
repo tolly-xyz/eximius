@@ -96,6 +96,10 @@ try {
   for (const [path, operations] of Object.entries(spec.paths)) {
     for (const [method, spec] of Object.entries(operations)) {
       const op = spec.operationId;
+      if (path.startsWith("/jobs")) {
+        assert.equal(spec.parameters.some(p => p.name === "timeout"), op === "submit_job");
+        continue;
+      }
       if (op === "status" || op === "plugins") continue;
       const target = path.replace("{tab}","current").replace("{plugin}","demo").replace("{action}","go");
       const response = fetch(url + target, {headers,method:method.toUpperCase(),body:JSON.stringify(samples[op])});
@@ -116,6 +120,67 @@ try {
     assert.equal(message.command.args.url, target);
     reply(message.id, {id:9, title:"test", url:target, current:true});
     await command;
+  }
+  const submission = {kind:"eval", expression:"sensitive()"};
+  assert.equal((await fetch(url + "/jobs")).status, 401);
+  assert.equal((await request("/jobs/missing")).status, 404);
+  assert.equal((await request("/jobs?timeout=0", submission)).status, 400);
+  assert.equal((await request("/jobs", {...submission, command:{op:"tabs"}})).status, 400);
+  assert.equal((await request("/jobs", {kind:"plugin",plugin:"demo",action:"go"})).status, 400);
+  const job = (await run("eval", "--background", "--main", "--tab", "9", submission.expression)).stdout.trim();
+  assert.match(job, /^[a-f0-9]{64}$/);
+  const workJob = await next();
+  assert.equal(workJob.timeout, null);
+  assert.equal(workJob.background, true);
+  assert.equal(workJob.tab, "9");
+  assert.equal(workJob.command.args.world, "main");
+  const path = "/jobs/" + job;
+  assert.equal((await request(path + "/result")).status, 409);
+  const follow = await request(path + "/follow");
+  assert.equal(follow.headers.get("content-type"), "application/x-ndjson");
+  await assert.rejects(run("jobs", "wait", job, "--timeout", "30"), {code:124});
+  post({id:workJob.id, progress:{tabId:9,running:false}});
+  post({id:workJob.id, progress:{tabId:9,running:true}});
+  reply(workJob.id, null);
+  const history = (await follow.text()).trim().split("\n").map(line => JSON.parse(line).job);
+  assert.deepEqual(history.map(j => j.state), ["pending","pending","running","succeeded"]);
+  assert.equal(history[1].tab_id, 9);
+  assert.equal(JSON.parse((await run("jobs","wait",job)).stdout).state,"succeeded");
+  assert.equal((await run("jobs","result",job)).stdout,"null\n");
+  assert.deepEqual(JSON.parse((await run("jobs","cancel",job)).stdout),history.at(-1));
+  env.ZATY_TAB = "42";
+  const plug = (await run("run","--background","demo","go","key=hidden","--timeout","400")).stdout.trim();
+  delete env.ZATY_TAB;
+  const native = await next();
+  assert.equal(native.timeout, 400);
+  assert.equal(native.command.args.logs, false);
+  assert.equal(native.command.args.current, "42");
+  assert.equal(native.command.args.tab, undefined);
+  const failure = {status:504,error:"private reason"};
+  post({id:native.id,status:504,type:"application/json",body:JSON.stringify(failure)});
+  const line = (await run("jobs","follow",plug)).stdout;
+  assert.equal(JSON.parse(line).job.error_status,504);
+  assert.doesNotMatch(line,/private/);
+  assert.deepEqual(JSON.parse((await run("jobs","show",plug)).stdout).error, failure);
+  await assert.rejects(run("jobs","result",plug), {code:124,stderr:"error: private reason\n"});
+  const list = (await run("jobs")).stdout;
+  assert.doesNotMatch(list,/sensitive|hidden|private/);
+  assert.equal(JSON.parse(list)[1].label,"demo/go");
+  const active = [];
+  for (let i = 0; i < 16; i++) {
+    const accepted = await (await request("/jobs", submission)).json();
+    active.push([accepted.id, (await next()).id]);
+  }
+  assert.equal((await request("/jobs", submission)).status,429);
+  await assert.rejects(run("eval","--background","1"),{code:1,stderr:"error: too many active jobs\n"});
+  for (const [id, call] of active) {
+    const target = "/jobs/" + id;
+    const cancelled = await (await request(target + "/cancel", {})).json();
+    assert.equal(cancelled.state,"cancelled");
+    assert.deepEqual(await next(), {id:call,cancel:true});
+    reply(call, "late");
+    assert.deepEqual(await (await request(target + "/cancel", {})).json(), cancelled);
+    assert.equal((await request(target + "/result")).status,409);
   }
   const tabs = run("tabs");
   const first = await next();

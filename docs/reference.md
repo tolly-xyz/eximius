@@ -117,6 +117,33 @@ Results go to stdout, one JSON value per line, and everything else to stderr. Li
 commands, they exit with 124 if the time was up, and with 1 after any other error, such
 as the tab or the browser closing.
 
+### Background jobs
+
+Use `--background` for an eval or a plugin action that returns one JSON value.
+Submission prints just the ID. Generators fail with 422 before the first yield.
+Run them in the foreground to stream values.
+
+```sh
+id=$(zaty eval --background 'fetch("/data.json").then(r => r.json())')
+zaty jobs
+zaty jobs show "$id"
+zaty jobs follow "$id"               # NDJSON until terminal
+zaty jobs wait "$id" --timeout 5000  # print just the terminal summary
+zaty jobs result "$id"               # JSON value or the stored error
+```
+
+`zaty run --background PLUGIN ACTION NAME=-` still reads stdin. As usual,
+`--tab` pins an action and `ZATY_TAB` changes its fallback tab. Once an action
+uses real input, it holds that tab's mouse and keyboard until it ends.
+
+Jobs have no default deadline. A submission's `--timeout MS` covers setup and
+execution. A wait timeout exits 124 and leaves the job alone. Disconnecting
+after acceptance or leaving a follow also leaves it running. Use
+`zaty jobs cancel "$id"` to cancel. Plugins receive a cooperative `AbortSignal`.
+For eval, cancellation prevents dispatch during setup and stops waiting after
+dispatch. JavaScript may continue and side effects can persist. Closing the tab
+or replacing its document during execution fails the job with 409.
+
 ## HTTP API
 
 The commands are a thin layer over this. Other clients can get the address and
@@ -127,7 +154,8 @@ curl -H "Authorization: Bearer $ZATY_TOKEN" $ZATY_URL/tabs
 ```
 
 or leave both to `zaty call GET /tabs`. Bodies are JSON objects, and errors look
-like `{"error": "…", "status": 404}`. Add `?timeout=MS` to any request (default 30000).
+like `{"error": "…", "status": 404}`. Foreground browser requests accept
+`?timeout=MS` (1–600000, default 30000).
 
 Each host allows 128 active browser requests, including open streams. If all
 slots are in use, new browser requests return 503 before reaching the extension.
@@ -171,6 +199,38 @@ unmet, the server returns 504 and `zaty wait` exits with status 124.
 long as you stay connected and without a time limit unless you set one. Each line is a
 `{"value": …}` or `{"log": "…"}`, or empty as a sign of life. If something goes wrong on
 the way, the last one is an error like the above.
+
+### Jobs API
+
+`POST /jobs` accepts either of these bodies and returns a pending summary (200).
+Optional `?timeout=MS` sets the execution deadline. Tab IDs are strings.
+Eval defaults to the current tab and isolated world. A plugin accepts optional
+`tab` or fallback `current` and defaults to empty arguments.
+
+```json
+{"kind":"eval","tab":"current","expression":"document.title","world":"isolated"}
+```
+
+```json
+{"kind":"plugin","plugin":"chat","action":"send","args":{"room":"17","text":"hi"}}
+```
+
+| Request | Response |
+| --- | --- |
+| `GET /jobs` | Summary array with IDs, kind, label, state, known tab, Unix millisecond timestamps and error status only |
+| `GET /jobs/ID` | Summary plus the stored error on failure |
+| `GET /jobs/ID/follow` | NDJSON `{"job": …}` summaries from the current snapshot through completion, with blank heartbeats |
+| `GET /jobs/ID/result` | JSON value on success, original HTTP error on failure, 409 while active or cancelled |
+| `POST /jobs/ID/cancel` | Updated detail, unchanged if already terminal |
+
+Setup is `pending`. The tab ID can appear before execution becomes `running`.
+The final state is `succeeded`, `failed` or `cancelled`. A failed result with
+status 504 makes `zaty jobs result` exit 124. Errors and results can be sensitive.
+
+Each authenticated profile allows 16 active jobs (429 when full) and retains
+up to 100 jobs, 4 MiB per output (413 if larger) and 32 MiB total. The oldest
+completed jobs go first. Jobs live in memory. A host disconnect or restart
+clears them, and unknown or evicted IDs return 404.
 
 ### Recording traffic
 
@@ -299,9 +359,10 @@ async fn list(port: u16, token: &str) -> Result<(), Box<dyn std::error::Error>> 
 }
 ```
 
-The optional timeout is in milliseconds. Use `follow` for network events and
-`plugin_stream` for actions that log or yield. Both expose an asynchronous stream
-of JSON records. Dropping a stream ends the subscription. Dropping a request
+The optional timeout is in milliseconds. Use `follow` for network events,
+`plugin_stream` for actions that log or yield, and `follow_job` for job summaries.
+Each exposes an asynchronous stream of JSON records.
+Dropping a stream ends the subscription. Dropping a request
 stops waiting for its reply. JavaScript already executing in a page can continue.
 
 ## Development

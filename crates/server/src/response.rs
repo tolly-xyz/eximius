@@ -9,7 +9,7 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use std::{io, time::Duration};
 use zatypota_api::{Command, Request};
 
-fn transport_error(error: Failure) -> Error {
+pub fn transport_error(error: Failure) -> Error {
     match error {
         Failure::Busy => Error(
             StatusCode::SERVICE_UNAVAILABLE,

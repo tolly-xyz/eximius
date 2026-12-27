@@ -25,3 +25,9 @@ post /tabs/{tab}/eval eval Evaluate any
 post /tabs/{tab}/network start_network Filter any
 get /tabs/{tab}/network network - any id after
 delete /tabs/{tab}/network stop_network - any
+post /jobs submit_job JobSubmission JobSummary
+get /jobs jobs - JobSummary[]
+get /jobs/{id} job - JobDetail
+get /jobs/{id}/follow follow_job - ndjson
+get /jobs/{id}/result job_result - any
+post /jobs/{id}/cancel cancel_job - JobDetail

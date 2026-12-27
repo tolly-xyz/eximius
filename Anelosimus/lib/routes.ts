@@ -1,9 +1,9 @@
-import { cdp, detach, openDialog, unlessDialog } from "./debugger";
+import { attach, cdp, detach, openDialog, unlessDialog } from "./debugger";
 import { ANSWERED, HttpError, unlessAborted, waitTimeout } from "./errors";
 import { cancelSaved, recording, requireNetwork, start, stopSaved } from "./traffic";
 import { callPage } from "./page";
 import { runPlugin } from "./plugins";
-import { takeTurn, type Line } from "./runs";
+import { takeTurn, type Line, type Progress } from "./runs";
 import { checkAllowed } from "./settings";
 import {
   act,
@@ -36,6 +36,8 @@ type Reply = {
 
 /** About how much of a long reply goes to the host at once; it takes 64 MiB at most. */
 const PART = 1 << 20;
+const JOB_LIMIT = 4 << 20;
+const FRAME_LIMIT = 64 << 20;
 
 // Acknowledgement only. Rust reads the data locally.
 class Capture {
@@ -51,25 +53,68 @@ class Raw {
   ) {}
 }
 
-async function evaluate(tabId: number, { expression, world = "isolated" }: Evaluate) {
-  let contextId: number | undefined;
-  if (world === "isolated") {
-    const { frameTree } = await cdp(tabId, "Page.getFrameTree");
-    const created = await cdp(tabId, "Page.createIsolatedWorld", { frameId: frameTree.frame.id });
-    contextId = created.executionContextId;
+async function evaluate(
+  tabId: number,
+  { expression, world = "isolated" }: Evaluate,
+  signal: AbortSignal,
+  progress?: Progress,
+) {
+  signal.throwIfAborted();
+  const page = new AbortController();
+  const gone = () => new HttpError(409, "the tab closed or navigated during evaluation");
+  const removed = (id?: number) => {
+    if (id === tabId) page.abort(gone());
+  };
+  const detached = (target: chrome.debugger.Debuggee) => removed(target.tabId);
+  const navigated = (target: chrome.debugger.Debuggee, event: string, params: any) => {
+    if (event === "Page.frameNavigated" && !params.frame.parentId) removed(target.tabId);
+  };
+  const replaced = (_added: number, old: number) => removed(old);
+  signal = AbortSignal.any([signal, page.signal]);
+  // Send directly after attach so there is no asynchronous gap between
+  // the last cancellation check and dispatch.
+  const command = (method: string, args = {}): Promise<any> =>
+    chrome.debugger.sendCommand({ tabId }, method, args);
+  async function work() {
+    await attach(tabId);
+    signal.throwIfAborted();
+    // Navigation during attach can precede Page.enable and its first event.
+    const tab = await getTab(tabId).catch(() => { throw gone(); });
+    await checkAllowed(tab.url);
+    signal.throwIfAborted();
+    let contextId: number | undefined;
+    if (world === "isolated") {
+      const { frameTree } = await command("Page.getFrameTree");
+      signal.throwIfAborted();
+      const created = await command("Page.createIsolatedWorld", { frameId: frameTree.frame.id });
+      signal.throwIfAborted();
+      contextId = created.executionContextId;
+    }
+    progress?.(tabId, true);
+    signal.throwIfAborted();
+    const { result, exceptionDetails } = await command("Runtime.evaluate", {
+      expression, contextId, awaitPromise: true, returnByValue: true,
+    });
+    if (exceptionDetails)
+      throw new HttpError(422, exceptionDetails.exception?.description ?? exceptionDetails.text);
+    return result.value ?? null;
   }
-  const { result, exceptionDetails } = await cdp(tabId, "Runtime.evaluate", {
-    expression,
-    contextId,
-    awaitPromise: true,
-    returnByValue: true,
-  });
-  if (exceptionDetails)
-    throw new HttpError(
-      422,
-      exceptionDetails.exception?.description ?? exceptionDetails.text,
-    );
-  return result.value ?? null;
+  chrome.tabs.onRemoved.addListener(removed);
+  chrome.tabs.onReplaced.addListener(replaced);
+  chrome.debugger.onDetach.addListener(detached);
+  chrome.debugger.onEvent.addListener(navigated);
+  try {
+    return await unlessAborted(signal, work());
+  } catch (error) {
+    if (!(error instanceof HttpError) && /context|navigat|closed|detach|no tab|frame|target/i.test(String(error)))
+      throw gone();
+    throw error;
+  } finally {
+    chrome.tabs.onRemoved.removeListener(removed);
+    chrome.tabs.onReplaced.removeListener(replaced);
+    chrome.debugger.onDetach.removeListener(detached);
+    chrome.debugger.onEvent.removeListener(navigated);
+  }
 }
 
 async function screenshot(tabId: number, format: string) {
@@ -116,6 +161,7 @@ async function dispatch(
   { id, command: cmd, tab: target, timeout }: Request,
   signal: AbortSignal,
   live: () => void,
+  progress?: Progress,
 ): Promise<unknown> {
   switch (cmd.op) {
     case "tabs":
@@ -128,7 +174,7 @@ async function dispatch(
       return runPlugin(plugin, name, action, args, {
         tab: tab === undefined ? undefined : await findTab(tab),
         current: () => findTab(current ?? "current"),
-        logs, signal, live,
+        logs, signal, live, progress,
       });
     }
   }
@@ -148,6 +194,7 @@ async function dispatch(
       return describe(await unlessDialog(tabId, () => navigate(tabId, cmd.args)));
   }
   await checkAllowed(tab.url);
+  progress?.(tabId, false);
   if (cmd.op === "dialog") return { dialog: openDialog(tabId) ?? null };
   if (cmd.op === "answer") return act(tabId, () => answerDialog(tabId, cmd.args));
   return unlessDialog<unknown>(tabId, async () => {
@@ -178,7 +225,7 @@ async function dispatch(
         await callPage(tabId, ["wait"], { ...cmd.args, timeout });
         return describe(await getTab(tabId));
       case "eval":
-        return evaluate(tabId, cmd.args);
+        return evaluate(tabId, cmd.args, signal, progress);
       case "start":
         return start(tabId, id, false, signal);
       case "follow":
@@ -224,7 +271,7 @@ function finish(id: number, reason: Error) {
 export const cancelAll = () => [...calls.keys()].forEach((id) => finish(id, CANCELLED));
 
 /** Does what the host asks, and gives the reply or the next part of it. */
-export async function handle(message: Message): Promise<(Reply & { id: number }) | undefined> {
+export async function handle(message: Message, progress: Progress): Promise<(Reply & { id: number }) | undefined> {
   const { id } = message;
   if (message.cancel) {
     finish(id, CANCELLED);
@@ -236,24 +283,40 @@ export async function handle(message: Message): Promise<(Reply & { id: number })
   if (!call) return; // it was cancelled
   let reply: Reply;
   try {
-    reply = message.next ? await nextPart(call) : await firstPart(call, message);
+    reply = message.next
+      ? await nextPart(call)
+      : await firstPart(call, message, message.background ? progress : undefined);
   } catch (error) {
     const status = error instanceof HttpError ? error.status : 500;
     const text = JSON.stringify({ error: error instanceof Error ? error.message : String(error), status });
     reply = { status, type: "application/json", body: message.next ? `${text}\n` : text };
   }
+  // A cancelled call may finish after a new host has reused its id.
+  if (calls.get(id) !== call) return;
+  if (!message.next && message.background) {
+    const encoder = new TextEncoder();
+    if (
+      reply.body.length > JOB_LIMIT ||
+      encoder.encode(reply.body).length > JOB_LIMIT ||
+      encoder.encode(JSON.stringify({ id, ...reply })).length > FRAME_LIMIT
+    ) {
+      const body = JSON.stringify({ status: 413, error: "job output exceeds 4 MiB" });
+      reply = { status: 413, type: "application/json", body };
+    }
+  }
   if (!reply.more) finish(id, ANSWERED);
   return call.abort.signal.reason === CANCELLED ? undefined : { id, ...reply };
 }
 
-async function firstPart(call: Call, request: Request): Promise<Reply> {
+async function firstPart(call: Call, request: Request, progress?: Progress): Promise<Reply> {
   const { signal } = call.abort;
   const late = request.command.op === "wait"
     ? waitTimeout(request.command.args)
     : request.read ? "timed out" : "timed out; the action may still have taken effect";
-  call.timer = setTimeout(() => call.abort.abort(new HttpError(504, late)), request.timeout);
+  if (request.timeout !== null)
+    call.timer = setTimeout(() => call.abort.abort(new HttpError(504, late)), request.timeout);
   const live = () => request.explicit || clearTimeout(call.timer);
-  const result = await unlessAborted(signal, dispatch(request, signal, live));
+  const result = await unlessAborted(signal, dispatch(request, signal, live, progress));
   if (result instanceof Capture) {
     return {
       status: 200,
@@ -269,7 +332,7 @@ async function firstPart(call: Call, request: Request): Promise<Reply> {
   }
   if (result instanceof Raw)
     return { status: 200, type: result.type, body: result.body, base64: result.base64 };
-  return { status: 200, type: "application/json", body: JSON.stringify(result ?? { ok: true }) };
+  return { status: 200, type: "application/json", body: JSON.stringify(result === undefined ? { ok: true } : result) };
 }
 
 const isStream = (value: any): value is AsyncIterable<Line[]> =>

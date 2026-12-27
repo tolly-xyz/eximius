@@ -18,7 +18,7 @@ pub struct Cli {
     /// Which tab to use (ZATY_TAB or the current tab)
     #[arg(long, global = true)]
     pub tab: Option<String>,
-    /// How long to wait for an answer (default 30000 ms)
+    /// How long to wait for an answer (foreground default 30000 ms, jobs unlimited)
     #[arg(long, value_name = "MS", global = true, value_parser = clap::value_parser!(u64).range(1..=600000))]
     pub timeout: Option<u64>,
     #[command(subcommand)]
@@ -155,9 +155,12 @@ pub enum Browser {
         text: Option<String>,
     },
     /// run code apart from the page's own scripts, or among them with --main
-    #[command(override_usage = "zaty eval JAVASCRIPT")]
+    #[command(override_usage = "zaty eval [--background] JAVASCRIPT")]
     Eval {
         expression: String,
+        /// Print a job ID and return immediately
+        #[arg(long)]
+        background: bool,
         #[arg(long)]
         main: bool,
     },
@@ -168,9 +171,18 @@ pub enum Browser {
         subcommand
     )]
     Network(Network),
+    /// list or manage background jobs
+    #[command(override_usage = "zaty jobs [show|follow|wait|result|cancel ID]")]
+    Jobs {
+        #[command(subcommand)]
+        action: Option<Jobs>,
+    },
     /// run a plugin's action, or say which there are; NAME=- reads stdin
-    #[command(override_usage="zaty run [PLUGIN [ACTION [NAME=VALUE...]]]", after_long_help=include_str!("../../../docs/plugins.md"))]
+    #[command(override_usage="zaty run [--background] [PLUGIN [ACTION [NAME=VALUE...]]]", after_long_help=include_str!("../../../docs/plugins.md"))]
     Run {
+        /// Submit a single-value action and print its job ID
+        #[arg(long, requires = "action")]
+        background: bool,
         plugin: Option<String>,
         action: Option<String>,
         #[arg(num_args=0..=98)]
@@ -255,6 +267,26 @@ pub enum Dialog {
 
 const CAPTURE_WARNING: &str = "Avoid following or recording two tabs at once. If both request the same URL at about\n\
     the same time, zaty can show the wrong tab's response even if you follow only one.";
+
+#[derive(Subcommand)]
+pub enum Jobs {
+    Show {
+        id: String,
+    },
+    Follow {
+        id: String,
+    },
+    /// Print the terminal summary. A wait timeout leaves the job running.
+    Wait {
+        id: String,
+    },
+    Result {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
+}
 
 #[derive(Subcommand)]
 pub enum Network {

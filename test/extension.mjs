@@ -218,6 +218,45 @@ await bounded;
 assert.equal(sent.at(-1).status, 504);
 gate.resolve();
 block = undefined;
+
+// Cancelling or timing out one foreground eval must not interrupt a
+// simultaneous eval on the same tab, and late results must be ignored.
+const evalGates = new Map();
+const prevSendCommand = chrome.debugger.sendCommand;
+chrome.debugger.sendCommand = async (target, method, params) => {
+  if (method === "Runtime.evaluate" && evalGates.has(params.expression))
+    return { result: { value: await evalGates.get(params.expression).promise } };
+  return prevSendCommand(target, method, params);
+};
+for (const expire of [false, true]) {
+  const firstGate = Promise.withResolvers();
+  const secondGate = Promise.withResolvers();
+  evalGates.set("first", firstGate);
+  evalGates.set("second", secondGate);
+  const firstId = expire ? 47 : 45;
+  const secondId = expire ? 48 : 46;
+  const before = sent.length;
+  const first = request(firstId, "eval", { expression: "first" }, 150);
+  const second = request(secondId, "eval", { expression: "second" }, 1000);
+  await flush();
+  if (expire) clock.tick(150);
+  else await receive({ id: firstId, cancel: true });
+  await first;
+  firstGate.resolve("late");
+  secondGate.resolve("ok");
+  await second;
+  await flush();
+  const replies = sent.slice(before);
+  if (expire) {
+    assert.deepEqual(replies.map(m => [m.id, m.status]), [[firstId, 504], [secondId, 200]]);
+  } else {
+    assert.deepEqual(replies.map(m => [m.id, m.status]), [[secondId, 200]]);
+  }
+  assert.equal(replies.at(-1).body, '"ok"');
+  evalGates.clear();
+}
+chrome.debugger.sendCommand = prevSendCommand;
+
 for (value of [null, false, 0, "", [], { ok: false }]) {
   await request(32, "eval", { expression: "work()" });
   assert.equal(sent.at(-1).body, JSON.stringify(value));

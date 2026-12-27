@@ -1,6 +1,6 @@
 //! One reader and one writer per native port. Dropping a pending HTTP future
 //! (including a response body) also releases its slot in the extension.
-use crate::{Error, Result, traffic::Traffic};
+use crate::{Error, Result, capture::Store, traffic::Traffic};
 use axum::{body::Body, http::StatusCode, response::Response};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::Deserialize;
@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::mpsc;
+use zatypota_api::Command;
 
 #[derive(Deserialize)]
 struct TrafficMessage {
@@ -31,6 +32,7 @@ struct Reply {
     base64: bool,
     #[serde(default)]
     more: bool,
+    capture: Option<u32>,
 }
 
 type Pending = Arc<Mutex<HashMap<u32, mpsc::Sender<Reply>>>>;
@@ -39,6 +41,7 @@ pub struct Bridge {
     out: Writer,
     pending: Pending,
     seq: AtomicU32,
+    captures: Store,
 }
 
 struct Call {
@@ -47,11 +50,15 @@ struct Call {
     out: Writer,
     rx: mpsc::Receiver<Reply>,
     done: bool,
+    capture: Option<Store>,
 }
 
 impl Drop for Call {
     fn drop(&mut self) {
         self.pending.lock().unwrap().remove(&self.id);
+        if let Some(store) = &self.capture {
+            store.end(self.id, 409, "capture cancelled".into());
+        }
         if !self.done {
             let out = self.out.clone();
             let msg = json!({"id":self.id,"cancel":true}).to_string().into_bytes();
@@ -108,8 +115,9 @@ impl Bridge {
     ) -> anyhow::Result<(Self, Option<crate::traffic::Push>)> {
         let (out, rx) = mpsc::channel(64);
         let pending = Pending::default();
+        let captures = Store::default();
         let traffic = if network {
-            Some(Traffic::start(dir, out.clone())?)
+            Some(Traffic::start(dir, out.clone(), captures.clone())?)
         } else {
             None
         };
@@ -134,6 +142,7 @@ impl Bridge {
                 out,
                 pending,
                 seq: AtomicU32::new(1),
+                captures,
             },
             push,
         ))
@@ -157,6 +166,17 @@ impl Bridge {
             pending: self.pending.clone(),
             rx,
             done: false,
+            capture: match &req.command {
+                Command::Start(filter) | Command::Follow(filter) => {
+                    self.captures.open(
+                        id,
+                        filter.clone(),
+                        matches!(req.command, Command::Follow(_)),
+                    );
+                    Some(self.captures.clone())
+                }
+                _ => None,
+            },
         };
         self.out.send(bytes).await.map_err(|_| Error::closed())?;
         let r = tokio::time::timeout(
@@ -172,7 +192,18 @@ impl Bridge {
         })?
         .ok_or_else(Error::closed)?;
         call.done = !r.more;
-        let body = if r.more {
+        if r.status == 200 && matches!(req.command, Command::Start(_)) {
+            // A saved recording belongs to the tab until stop, replacement or detach.
+            call.capture = None;
+        }
+        let body = if let Some(capture) = r.capture {
+            let data = self.captures.get(capture)?;
+            match req.command {
+                Command::Network(query) => return data.read(&query),
+                Command::Follow(_) if capture == id && r.more => data.stream(call),
+                _ => return Err(Error::closed()),
+            }
+        } else if r.more {
             Body::from_stream(parts(call))
         } else if r.base64 {
             Body::from(BASE64_STANDARD.decode(r.body)?)

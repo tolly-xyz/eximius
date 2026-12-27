@@ -14,6 +14,7 @@ async-stream.workspace = true
 axum.workspace = true
 base64.workspace = true
 flate2.workspace = true
+encoding_rs.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 rustix.workspace = true

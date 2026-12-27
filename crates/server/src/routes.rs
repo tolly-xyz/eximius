@@ -96,11 +96,6 @@ fn validate(c: &Command) -> anyhow::Result<()> {
             "give text, selector or url"
         ),
         Start(f) | Follow(f) => validate_filter(f)?,
-        Run(i) => {
-            if let Some(f) = &i.action.network {
-                validate_filter(f)?;
-            }
-        }
         _ => {}
     }
     Ok(())

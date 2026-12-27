@@ -450,7 +450,6 @@ const tests = {
         ["async () => { setTimeout(() => {\n  JSON.parse('{oops');\n}, 20); await zaty.sleep(5000); };", /^error: e2e\.js:3: SyntaxError: /],
         ["async () => {\n  Promise.reject(new Error('nobody waits'));\n  await zaty.sleep(5000); };", /^error: e2e\.js:3: nobody waits$/],
         ["async () => {\n  zaty.press({ key: 'Escape' });\n  return 1; };", /^error: e2e\.js:3: zaty\.press needs an await in front of it$/],
-        ["async () => { for await (const _ of zaty.network()); };", /^error: e2e\.js:2: zaty\.network needs a \/\/ @network line/],
         ["async () => { await zaty.click({ target: '#ask' }); };", /^error: the page is showing a dialog \(confirm: "Sure\?"\)/],
       ]) {
         go(code);
@@ -674,7 +673,7 @@ const tests = {
     await assert.rejects(zaty("-p", name, "network", "follow"), refusal);
     await assert.rejects(zaty("open", name, "--network"), refusal);
     await withPlugin(`// @action a\n// @network\nzaty.actions.a = () => 1;`, () =>
-      assert.rejects(zaty("-p", name, "run", plugin, "a"), refusal));
+      assert.rejects(zaty("-p", name, "run", plugin, "a"), /@network was removed/));
     assert.match((await zaty("-p", name, "call", "POST", "/tabs/current/network").catch(({ message }) => message)),
       /wasn't opened to record traffic; `zaty open --network` does/);
     const no = await answer("");
@@ -870,21 +869,30 @@ const recording = {
     await zaty("close-tab");
   },
 
-  async "an action can read its page's traffic from the start"() {
-    await withPlugin(`// @action listen ${home}/live
-      // @network /socket --type websocket
-      zaty.actions.listen = async () => {
-        const said = [];
-        for await (const { direction, body, base64 } of zaty.network()) {
-          said.push(base64 ? "binary" : body);
-          if (said.length === 3) break;
-        }
-        // It starts over, however much has been read.
-        for await (const { body } of zaty.network())
-          if (body === "last") return said.sort();
-      };`, async () => {
-      assert.deepEqual(await ok("POST", `/plugins/${plugin}/listen`), ["binary", "from page", "last"]);
+  async "follow acknowledges readiness before navigation without waiting for traffic"() {
+    const { id } = await ok("POST", "/tabs", { url: "about:blank" });
+    const path = `/tabs/${id}`;
+    const stream = await fetch(`http://127.0.0.1:${port}${path}/network?follow&types=websocket`, {
+      headers: { authorization: `Bearer ${token}` },
     });
+    assert.equal(stream.status, 200);
+    assert.equal(stream.headers.get("content-type"), "application/x-ndjson");
+    const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
+    try {
+      await ok("POST", path + "/navigate", { url: home + "/live" });
+      let text = "";
+      while (!text.includes('"last"')) {
+        const { done, value } = await reader.read();
+        assert.equal(done, false);
+        text += value;
+      }
+      const messages = text.trim().split("\n").filter(Boolean).map(line => JSON.parse(line).value);
+      assert.deepEqual(messages.map(m => m.body).sort(), ["AP8=", "from page", "last"]);
+      assert.ok(messages.every(m => m.type === "websocket"));
+    } finally {
+      await reader.cancel();
+      await ok("DELETE", path);
+    }
   },
 
   async "a page notices no more in a browser that can record"() {

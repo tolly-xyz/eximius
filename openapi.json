@@ -3920,10 +3920,6 @@
           },
           "name": {
             "type": "string"
-          },
-          "network": {
-            "$ref": "#/components/schemas/Filter",
-            "nullable": true
           }
         },
         "additionalProperties": false

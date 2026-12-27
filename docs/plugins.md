@@ -16,11 +16,9 @@ zaty.actions.send = async ({ text }) => {
 };
 
 // @action listen https://chat.example.com/{room}  Prints messages as they come.
-// @network /socket
 zaty.actions.listen = async function* () {
-  for await (const { body } of zaty.network()) {
-    const { author, text } = JSON.parse(body);
-    if (text) yield { author, text };
+  for await (const message of zaty.added(".message", el => el.dataset.id)) {
+    yield { author: message.dataset.author, text: message.innerText };
   }
 };
 ```
@@ -37,17 +35,15 @@ all of it runs again for each action.
 
 ## The comments
 
-They're how zaty knows what a plugin can do. `@arg` and `@network` lines belong to
+They're how zaty knows what a plugin can do. `@arg` lines belong to
 the `@action` above them.
 
 - `// @action NAME [ADDRESS] [DESCRIPTION]`
 - `// @arg NAME DESCRIPTION` for an argument, or `// @arg [NAME] DESCRIPTION` for one
   that can be left out. Any others are refused. From the command line, they're
   always text; `NAME=-` reads one from stdin, such as a password.
-- `// @network [URL_PART] [--type LIST]` records what the page sends and receives, for
-  `zaty.network()`. It works like `zaty network follow`, and like that, needs a browser
-  that was opened with `zaty open --network`. That makes it slightly easier to notice, so
-  leave it out if reading the page will do.
+
+To observe traffic alongside a plugin, start [a network capture](reference.md#recording-traffic) in the caller before running the action on that tab.
 
 ## Where an action runs
 
@@ -76,11 +72,6 @@ Everything that scripts in a page can, and:
 - `zaty.added(selector, key)`, for `for await`: every element that matches, now and as
   they appear. The key tells them apart, as in `(el) => el.dataset.id`, because sites
   often replace an element with a copy.
-- `zaty.network()`, for `for await`: what the `@network` line asks for, since the action's
-  own tab opened, or since it started in another one. Each has a `type`, `url` and `body`,
-  and either `status` and `method`, or a `direction` (`received` or `sent`). A binary
-  body has `base64: true`. One that couldn't be recorded has a `missing` instead, which
-  says why.
 - `zaty.find({ target })`, `zaty.text({ target })` and `zaty.snapshot({ target })`, for an
   element, its text and its outline.
 - `chrome.storage.local`, to remember something between runs. All plugins share it, so

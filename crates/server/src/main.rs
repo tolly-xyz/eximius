@@ -1,4 +1,5 @@
 mod bridge;
+mod capture;
 mod routes;
 mod traffic;
 use anyhow::Context;

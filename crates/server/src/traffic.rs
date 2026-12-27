@@ -1,14 +1,16 @@
 //! Chromium writes a single NetLog without tab IDs. Join those events with
 //! webRequest claims from the extension on one worker, in either arrival order.
 mod frames;
-use crate::bridge::Writer;
+use crate::{
+    bridge::Writer,
+    capture::{Data, Entry, Store},
+};
 use anyhow::Result;
 use axum::{body::Body, response::Response};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use frames::{Http2, Message, Reader};
 use rustix::fs::{Mode, OFlags, fcntl_setfl, open};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -22,7 +24,6 @@ use std::{
     time::{Duration, Instant},
 };
 const LIMIT: usize = 32 * 1024 * 1024;
-const PART: usize = 150 * 1024;
 
 #[derive(Clone, Default)]
 pub struct Push {
@@ -83,8 +84,25 @@ enum Event {
 #[serde(rename_all = "lowercase")]
 pub enum Order {
     Sync(u64),
-    Mode { recording: bool, following: bool },
-    Want { id: u64, on: bool },
+    Mode {
+        recording: bool,
+        following: bool,
+    },
+    Want {
+        id: u64,
+        targets: HashMap<u32, u64>,
+    },
+    End {
+        id: u32,
+        status: u16,
+        reason: Option<String>,
+    },
+    Lost {
+        target: u32,
+        r#type: String,
+        url: String,
+        reason: String,
+    },
     Claim(Claim),
 }
 
@@ -97,9 +115,10 @@ pub struct Claim {
     headers: Vec<(String, String)>,
     #[serde(default)]
     cached: bool,
-    wanted: bool,
+    r#type: String,
     #[serde(default)]
-    after: u64,
+    mime: String,
+    targets: HashMap<u32, u64>,
 }
 
 #[derive(Deserialize)]
@@ -142,7 +161,7 @@ pub struct Traffic {
 }
 
 impl Traffic {
-    pub fn start(dir: &Path, out: Writer) -> Result<Self> {
+    pub fn start(dir: &Path, out: Writer, captures: Store) -> Result<Self> {
         let pipe = dir.join("traffic-log");
         if dir.join("traffic/log").try_exists()? {
             fs::rename(dir.join("traffic/log"), &pipe)?;
@@ -161,7 +180,7 @@ impl Traffic {
             path: format!("/{}", zatypota_common::random()?),
             ..Default::default()
         };
-        let mut log = Log::new(out, push.clone());
+        let mut log = Log::new(out, push.clone(), captures);
         std::thread::spawn(move || {
             for input in rx {
                 match input {
@@ -255,27 +274,65 @@ struct Synced {
     problem: Option<&'static str>,
 }
 
-#[derive(Default, Serialize)]
-struct News<'a> {
+// Only lifetime notifications about persistent connections go back to Chrome.
+#[derive(Serialize)]
+struct Closed {
     of: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    began: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    direction: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    event: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    missing: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     lost: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    body: Option<Cow<'a, str>>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    base64: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    more: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    done: bool,
+}
+
+struct Sink {
+    port: Writer,
+    captures: Store,
+}
+
+impl Claim {
+    fn lasting(&self) -> bool {
+        matches!(self.r#type.as_str(), "websocket" | "eventsource")
+    }
+
+    fn filter(&mut self, captures: &Store) {
+        self.targets
+            .retain(|id, _| captures.matches(*id, &self.r#type, &self.url));
+    }
+
+    fn after(&self) -> u64 {
+        if self.lasting() {
+            0
+        } else {
+            self.targets.values().copied().min().unwrap_or_default()
+        }
+    }
+
+    fn entry(&self) -> Entry {
+        let mut entry = Entry {
+            r#type: self.r#type.clone(),
+            url: self.url.clone(),
+            ..Default::default()
+        };
+        if !self.lasting() {
+            entry.method = Some(self.method.clone());
+            entry.status = Some(self.status);
+            entry.mime = Some(self.mime.clone());
+        }
+        entry
+    }
+
+    fn close(&self, out: &Sink, lost: Option<&'static str>) {
+        if let Some(why) = lost {
+            let mut entry = self.entry();
+            entry.missing = Some(if self.lasting() {
+                format!("messages of this connection can't be recorded: {why}")
+            } else {
+                why.into()
+            });
+            out.captures.publish(self.targets.keys(), entry);
+        }
+        if self.lasting() {
+            send(&out.port, Closed { of: self.id, lost });
+        }
+    }
 }
 
 fn send(out: &Writer, traffic: impl Serialize) {
@@ -290,33 +347,6 @@ fn send(out: &Writer, traffic: impl Serialize) {
     }
 }
 
-fn body<'a>(out: &Writer, mut meta: News<'a>, mut bytes: &'a [u8], text: bool) {
-    let done = meta.done;
-    let plain = text && std::str::from_utf8(bytes).is_ok();
-    loop {
-        let mut n = bytes.len().min(PART);
-        if plain {
-            while n < bytes.len() && bytes[n] & 192 == 128 {
-                n -= 1
-            }
-        }
-        let (chunk, rest) = bytes.split_at(n);
-        meta.body = Some(if plain {
-            Cow::Borrowed(std::str::from_utf8(chunk).unwrap())
-        } else {
-            Cow::Owned(BASE64_STANDARD.encode(chunk))
-        });
-        meta.base64 = !plain;
-        meta.more = !rest.is_empty();
-        meta.done = done && !meta.more;
-        send(out, &meta);
-        if !meta.more {
-            break;
-        }
-        bytes = rest;
-    }
-}
-
 #[derive(Default)]
 struct Job {
     url: String,
@@ -328,8 +358,7 @@ struct Job {
     ended: Option<Instant>,
     cancelled: bool,
     too_big: bool,
-    claim: Option<u64>,
-    wanted: bool,
+    claim: Option<Claim>,
     data: Vec<u8>,
     sse: bool,
     ws: bool,
@@ -350,7 +379,7 @@ impl Job {
     fn score(&self, claim: &Claim, settle: bool) -> Option<usize> {
         if self.started == 0
             || self.claim.is_some()
-            || self.began <= claim.after
+            || self.began <= claim.after()
             || self.url != without_hash(&claim.url)
             || self.method != claim.method
         {
@@ -373,16 +402,18 @@ impl Job {
         (settle || exact).then_some(found)
     }
 
-    fn message(&mut self, out: &Writer, m: Message) {
-        if let Some(id) = self.claim {
-            if self.wanted {
-                let meta = News {
-                    of: id,
-                    direction: Some(if m.sent { "sent" } else { "received" }),
-                    event: m.event.as_deref(),
-                    ..Default::default()
-                };
-                body(out, meta, &m.data, m.text)
+    fn message(&mut self, out: &Sink, m: Message) {
+        if let Some(claim) = &self.claim {
+            if !claim.targets.is_empty() {
+                let mut entry = claim.entry();
+                entry.direction = Some(if m.sent { "sent" } else { "received" });
+                entry.event = m.event;
+                entry.data = Some(if m.text {
+                    Data::decode(m.data, "", None)
+                } else {
+                    Data::Binary(m.data)
+                });
+                out.captures.publish(claim.targets.keys(), entry);
             }
         } else if self.early_size + m.data.len() + 64 <= LIMIT {
             self.early_size += m.data.len() + 64;
@@ -390,7 +421,7 @@ impl Job {
         }
     }
 
-    fn bytes(&mut self, out: &Writer, bytes: &[u8]) {
+    fn bytes(&mut self, out: &Sink, bytes: &[u8]) {
         if self.too_big || self.ws {
             return;
         }
@@ -407,7 +438,7 @@ impl Job {
         }
     }
 
-    fn socket(&mut self, out: &Writer, sent: bool, bytes: &[u8]) {
+    fn socket(&mut self, out: &Sink, sent: bool, bytes: &[u8]) {
         if self.lost.is_some() {
             return;
         }
@@ -427,36 +458,34 @@ impl Job {
         }
     }
 
-    fn finish(self, out: &Writer) {
-        let Some(id) = self.claim else { return };
-        let meta = News {
-            of: id,
-            began: Some(self.began),
-            done: true,
-            ..Default::default()
-        };
-        if let Some(reason) = self.lost {
-            send(
-                out,
-                News {
-                    of: id,
-                    lost: Some(reason),
-                    done: true,
-                    ..Default::default()
-                },
-            )
-        } else if self.cancelled || self.sse || self.ws {
-            send(out, meta)
-        } else if self.too_big {
-            send(
-                out,
-                News {
-                    missing: Some("the body was too big to keep"),
-                    ..meta
-                },
-            )
-        } else {
-            body(out, meta, &self.data, true)
+    fn finish(self, out: &Sink) {
+        let Some(mut claim) = self.claim else { return };
+        if claim.lasting() || self.lost.is_some() {
+            claim.close(out, self.lost);
+        } else if !self.cancelled {
+            claim.targets.retain(|_, after| self.began > *after);
+            if claim.targets.is_empty() {
+                return;
+            }
+            let mut entry = claim.entry();
+            if self.too_big {
+                entry.missing = Some("the body was too big to keep".into());
+            } else {
+                let charset = claim
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .and_then(|(_, v)| {
+                        v.split(';').skip(1).find_map(|p| {
+                            let (k, v) = p.split_once('=')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("charset")
+                                .then(|| v.trim().trim_matches('"'))
+                        })
+                    });
+                entry.data = Some(Data::decode(self.data, &claim.mime, charset));
+            }
+            out.captures.publish(claim.targets.keys(), entry);
         }
     }
 }
@@ -477,7 +506,7 @@ struct Socket {
 
 struct Log {
     push: Push,
-    out: Writer,
+    out: Sink,
     line: u64,
     ended: bool,
     recording: bool,
@@ -490,10 +519,13 @@ struct Log {
 }
 
 impl Log {
-    fn new(out: Writer, push: Push) -> Self {
+    fn new(out: Writer, push: Push, captures: Store) -> Self {
         Self {
             push,
-            out,
+            out: Sink {
+                port: out,
+                captures,
+            },
             line: 0,
             ended: false,
             recording: false,
@@ -508,7 +540,12 @@ impl Log {
 
     fn wake(&self) {
         let needed = !self.syncs.is_empty()
-            || self.following && (!self.claims.is_empty() || self.jobs.values().any(|j| j.wanted));
+            || self.following
+                && (!self.claims.is_empty()
+                    || self
+                        .jobs
+                        .values()
+                        .any(|j| j.claim.as_ref().is_some_and(|c| !c.targets.is_empty())));
         if !self.push.active.swap(needed, SeqCst) && needed {
             self.push.wake.notify_one()
         }
@@ -516,7 +553,7 @@ impl Log {
 
     fn failed_sync(&self, id: u64) {
         send(
-            &self.out,
+            &self.out.port,
             Synced {
                 synced: id,
                 line: self.line,
@@ -540,14 +577,15 @@ impl Log {
     }
 
     fn order(&mut self, order: Order) {
-        if self.ended {
-            if let Order::Sync(id) = order {
-                self.failed_sync(id);
-            }
-            return;
-        }
         let next = self.push.mark.load(SeqCst) + 1;
         match order {
+            Order::End { id, status, reason } => self.out.captures.end(
+                id,
+                status,
+                reason.unwrap_or_else(|| "recording ended".into()),
+            ),
+            Order::Sync(id) if self.ended => self.failed_sync(id),
+            _ if self.ended => (),
             Order::Sync(id) => self.syncs.push((next, id)),
             Order::Mode {
                 recording,
@@ -565,17 +603,41 @@ impl Log {
                     })
                 }
             }
-            Order::Want { id, on } => {
-                for job in self.jobs.values_mut().filter(|job| job.claim == Some(id)) {
-                    job.wanted = on;
+            Order::Lost {
+                target,
+                r#type,
+                url,
+                reason,
+            } => {
+                if !self.out.captures.matches(target, &r#type, &url) {
+                    return;
                 }
-                for (_, claim) in &mut self.claims {
-                    if claim.id == id {
-                        claim.wanted = on;
-                    }
+                self.out.captures.publish(
+                    [&target],
+                    Entry {
+                        r#type,
+                        url,
+                        missing: Some(format!(
+                            "messages of this connection can't be recorded: {reason}"
+                        )),
+                        ..Default::default()
+                    },
+                );
+            }
+            Order::Want { id, targets } => {
+                if let Some(claim) = self
+                    .jobs
+                    .values_mut()
+                    .filter_map(|j| j.claim.as_mut())
+                    .chain(self.claims.iter_mut().map(|(_, c)| c))
+                    .find(|c| c.id == id)
+                {
+                    claim.targets = targets;
+                    claim.filter(&self.out.captures);
                 }
             }
-            Order::Claim(claim) => {
+            Order::Claim(mut claim) => {
+                claim.filter(&self.out.captures);
                 self.claims.push((next, claim));
                 self.settle(0);
             }
@@ -598,8 +660,13 @@ impl Log {
                 .max();
             if let Some((_, _, id)) = best {
                 let j = self.jobs.get_mut(&id).unwrap();
-                j.claim = Some(claim.id);
-                j.wanted = claim.wanted;
+                // Consume even an unobserved match. Otherwise an identical
+                // request in the next tab can pick up this response.
+                if !claim.lasting() && claim.targets.is_empty() {
+                    self.jobs.remove(&id);
+                    continue;
+                }
+                j.claim = Some(claim);
                 for msg in std::mem::take(&mut j.early) {
                     j.message(&self.out, msg)
                 }
@@ -607,15 +674,7 @@ impl Log {
                     self.jobs.remove(&id).unwrap().finish(&self.out)
                 }
             } else if mark >= deadline {
-                send(
-                    &self.out,
-                    News {
-                        of: claim.id,
-                        missing: Some("the browser's log doesn't have the body"),
-                        done: true,
-                        ..Default::default()
-                    },
-                )
+                claim.close(&self.out, Some("the browser's log doesn't have the body"));
             } else {
                 pending.push((deadline, claim))
             }
@@ -626,7 +685,7 @@ impl Log {
                 return true;
             }
             send(
-                &self.out,
+                &self.out.port,
                 Synced {
                     synced: id,
                     line: self.line,
@@ -940,7 +999,11 @@ mod tests {
                 path: "/push".into(),
                 ..Default::default()
             },
+            Store::default(),
         );
+        log.out
+            .captures
+            .open(1, serde_json::from_value(json!({})).unwrap(), false);
         log.test_order(json!({"mode":{"recording":true,"following":false}}));
         (log, rx)
     }
@@ -968,7 +1031,7 @@ mod tests {
     }
 
     fn claim(id: u64, tag: &str, after: u64) -> Value {
-        json!({"claim":{"id":id,"url":format!("{URL}#hash"),"method":"GET","status":200,"headers":[["test",tag]],"after":after,"wanted":true}})
+        json!({"claim":{"id":id,"url":format!("{URL}#hash"),"method":"GET","status":200,"headers":[["test",tag]],"targets":{"1":after},"type":"fetch"}})
     }
 
     #[test]
@@ -1035,14 +1098,14 @@ mod tests {
                 Event::UrlRequestDelegateResponseStarted,
                 &json!({"phase":1,"source":{"id":9}}),
             );
-            log.test_order(json!({"claim":{"id":8,"url":url,"method":"GET","status":200,"headers":[],"wanted":true}}));
+            log.test_order(json!({"claim":{"id":8,"url":url,"method":"GET","status":200,"headers":[],"targets":{"1":0},"type":"websocket"}}));
             if connected {
                 assert!(rx.try_recv().is_err());
                 log.close(7);
             }
             let reply = next(&mut rx);
             assert_eq!(reply["of"], 8);
-            assert_eq!(reply["done"], true);
+            assert!(reply.get("body").is_none());
             assert_eq!(reply["lost"].is_string(), !connected);
         }
     }
@@ -1054,15 +1117,29 @@ mod tests {
         log.test_order(claim(11, "second", 0));
         assert!(rx.try_recv().is_err());
         response(&mut log, 2, "second");
-        assert_eq!(
-            next(&mut rx),
-            json!({"of":11,"body":"second","began":6,"done":true})
-        );
         log.test_order(claim(12, "first", 0));
-        assert_eq!(
-            next(&mut rx),
-            json!({"of":12,"body":"first","began":1,"done":true})
-        );
+        assert_eq!(entry(&log, 1)["body"], "second");
+        assert_eq!(entry(&log, 2)["body"], "first");
+        assert!(rx.try_recv().is_err());
+    }
+
+    fn entry(log: &Log, id: u32) -> Value {
+        let response = log
+            .out
+            .captures
+            .get(1)
+            .unwrap()
+            .read(&zatypota_api::ReadNetwork {
+                id: Some(id),
+                after: None,
+            })
+            .unwrap();
+        let bytes = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
     }
 
     #[test]
@@ -1076,43 +1153,33 @@ mod tests {
             Event::UrlRequestJobFilteredBytesRead,
             &json!({"source":{"id":2},"params":{"bytes":BASE64_STANDARD.encode("1\n")}}),
         );
-        assert!(next(&mut rx)["missing"].is_string());
+        assert!(entry(&log, 1)["missing"].is_string());
         assert_eq!(next(&mut rx), json!({"synced":4,"line":7}));
     }
 
     #[test]
-    fn split_utf8_and_binary_round_trip() {
-        let (out, mut rx) = tokio::sync::mpsc::channel(8);
-        for data in [
-            format!("{}🕷", "a".repeat(PART - 1)).into_bytes(),
-            vec![255; PART + 1],
-        ] {
-            body(
-                &out,
-                News {
-                    of: 1,
-                    done: true,
-                    ..Default::default()
-                },
-                &data,
-                true,
-            );
-            let a = next(&mut rx);
-            let b = next(&mut rx);
-            assert!(a["done"].is_null());
-            assert_eq!(a["more"], true);
-            assert_eq!(b["done"], true);
-            let joined = format!(
-                "{}{}",
-                a["body"].as_str().unwrap(),
-                b["body"].as_str().unwrap()
-            );
-            let got = if b["base64"] == true {
-                BASE64_STANDARD.decode(joined).unwrap()
-            } else {
-                joined.into_bytes()
-            };
-            assert_eq!(got, data);
-        }
+    fn large_body_stays_in_rust() {
+        let (mut log, mut rx) = fixture();
+        let body = "🕷".repeat(300_000);
+        log.test_order(claim(11, "tag", 0));
+        log.test_event(
+            Event::UrlRequestStartJob,
+            &json!({"source":{"id":1},"phase":1,"params":{"url":URL,"method":"GET"}}),
+        );
+        log.test_event(
+            Event::HttpTransactionReadResponseHeaders,
+            &json!({"source":{"id":1},"params":{"headers":["HTTP/1.1 200 OK","Test: tag"]}}),
+        );
+        log.test_event(
+            Event::UrlRequestDelegateResponseStarted,
+            &json!({"source":{"id":1},"phase":1}),
+        );
+        log.test_event(
+            Event::UrlRequestJobFilteredBytesRead,
+            &json!({"source":{"id":1},"params":{"bytes":BASE64_STANDARD.encode(&body)}}),
+        );
+        log.test_event(Event::RequestAlive, &json!({"source":{"id":1},"phase":2}));
+        assert_eq!(entry(&log, 1)["body"], body);
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -169,10 +169,8 @@ async fn run() -> Result<()> {
         let (Some(name), Some(action)) = (plugin, action) else {
             return output::describe(&profile, &list, plugin.as_deref());
         };
-        if let Some(plugin) = list.iter().find(|v| v.name == *name)
-            && plugins::action(plugin, action)?.network.is_some()
-        {
-            launch::open(&profile, None, &mut tab).await?;
+        if let Some(plugin) = list.iter().find(|v| v.name == *name) {
+            plugins::action(plugin, action)?;
         }
     }
     ensure_running(&profile).await?;

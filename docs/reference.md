@@ -172,7 +172,7 @@ the way, the last one is an error like the above.
 
 `network` only works in a browser that was opened for it, because that has
 [a cost](#what-pages-can-see). `zaty open --network` does that. `zaty network start` and
-`follow`, and plugins with a `@network` line, do it too if the browser isn't open yet.
+`follow` do it too if the browser isn't open yet.
 If it is, they ask before they restart it, or fail if there's nobody to ask. Its tabs
 open again, with their history and sign-ins. `zaty open --restart` goes back to a browser
 that doesn't record, in the same way. Over HTTP, `network` answers with a 409 until then.
@@ -184,6 +184,24 @@ It covers responses whose request comes after that, and all further messages, al
 connections that were already open. The last 200 responses and 1000 messages are kept,
 and reading them doesn't remove them. If something can't be recorded, its entry says so
 in `missing`.
+
+Full entries include `type`, `url` and `body`. Responses include `method` and `status`.
+Messages include `direction` (`sent` or `received`). A binary body has `base64: true`.
+
+Each tab has one saved recording. Starting again replaces it and resets its
+entry numbers. Pass the last number you read as `?after=N` to get newer entries.
+The response's `missing` count tells you how many have already been evicted.
+
+Each `?follow` request has its own filters and queue. Closing it leaves other
+followers and the saved recording alone. A slow follower gets a log line with
+the number of entries it missed when its queue exceeds roughly 50 MB.
+
+To capture the first requests of a new page, open `about:blank` with `POST /tabs`
+and use the returned tab id for both calls. Wait for a successful
+`POST /tabs/ID/network` or the HTTP 200 headers from `GET /tabs/ID/network?follow`
+before sending `POST /tabs/ID/navigate`. The headers confirm the subscription
+is ready even when no traffic has arrived. With the Rust client, await `follow`
+before navigating, then read the stream.
 
 Traffic comes from Chromium's own log of it, which only starts with the browser. Zaty throws
 away what nobody asked for, and never saves any of it. What a page finds in its memory

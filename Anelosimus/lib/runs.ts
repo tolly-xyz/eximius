@@ -1,6 +1,5 @@
 import { unlessDialog } from "./debugger";
 import { HttpError, unlessAborted } from "./errors";
-import type { Line, Read } from "./network";
 import { inject, type Page } from "./page";
 
 /** How many values an action may be ahead of whoever reads them. */
@@ -69,9 +68,6 @@ function perform(run: string, plugin: string, action: string, args: object) {
 /** An action that's running, under a name that no other script can guess. */
 type Run = {
   connect: (port: chrome.runtime.Port) => void;
-  tell: (message: Message) => void;
-  /** gives the traffic it has a `@network` line for */
-  read?: Read;
   /** what to call to give back the mouse and keyboard, once it has them */
   turn?: Promise<() => void>;
 };
@@ -126,17 +122,7 @@ export async function input<T>(tabId: number, who: Who, work: () => Promise<T>):
   }
 }
 
-/** The traffic for an action that has a `@network` line. */
-export async function readNetwork(who: Who, after: number) {
-  const { read, tell } = find(who);
-  if (!read) throw new Error("zaty.network needs a // @network line below the @action");
-  const { lines, last } = await read(after);
-  const entries = [];
-  for (const line of lines)
-    if ("log" in line) tell(line);
-    else entries.push(line.value);
-  return { entries, last };
-}
+export type Line = { value: unknown } | { log: string };
 
 /**
  * Performs an action until it's done or the signal aborts. Gives the value that it
@@ -147,9 +133,8 @@ export async function run(
   plugin: string,
   action: string,
   args: object,
-  { signal, read, note, logs, live }: {
+  { signal, note, logs, live }: {
     signal: AbortSignal;
-    read?: Read;
     /** something to log first */
     note?: string;
     logs: boolean;
@@ -192,8 +177,6 @@ export async function run(
       );
       port.postMessage(AHEAD); // go ahead
     },
-    tell,
-    read,
   });
   signal.addEventListener("abort", over);
   if (note) tell({ log: note });

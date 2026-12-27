@@ -25,6 +25,7 @@ sha2 = "0.10"
 rustix = {version="1",features=["fs","process"]}
 getrandom = {version="0.4",features=["std"]}
 flate2 = "1"
+encoding_rs = "0.8"
 tar = "0.4"
 futures-util = "0.3"
 async-stream = "0.3"

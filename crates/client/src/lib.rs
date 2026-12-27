@@ -102,6 +102,9 @@ impl Client {
             self.request("POST", &path, Some(args.to_string())).await?,
         ))
     }
+    /// Resolves once capture is active, before the first network event.
+    /// Await this before navigating or performing the action to observe.
+    /// Drop the returned stream to end only this subscription.
     pub async fn follow(
         &self,
         tab: &str,

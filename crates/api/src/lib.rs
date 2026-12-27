@@ -234,9 +234,6 @@ pub struct Action {
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub address: Option<String>,
     pub args: Vec<Argument>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "codegen", ts(optional))]
-    pub network: Option<Filter>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

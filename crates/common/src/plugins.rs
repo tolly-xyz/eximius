@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{fs, path::Path};
-use zatypota_api::{Action, Argument, Filter, Plugin};
+use zatypota_api::{Action, Argument, Plugin};
 pub fn valid(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
@@ -55,58 +55,36 @@ fn line(actions: &mut Vec<Action>, text: &str) -> Result<()> {
             .into(),
             address,
             args: vec![],
-            network: None,
         });
         return Ok(());
     }
-    if !matches!(tag, "@network" | "@arg") {
+    if tag == "@network" {
+        bail!("@network was removed. use zaty network follow from the caller")
+    }
+    if tag != "@arg" {
         return Ok(());
     }
     let action = actions
         .last_mut()
         .with_context(|| format!("{tag} should be below the @action that it's about"))?;
-    if tag == "@arg" {
-        let name = word
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(word);
-        ensure!(!word.is_empty(), "@arg needs a name");
-        ensure!(
-            valid(name),
-            "an argument can't be called {name}; use letters, digits, - and _"
-        );
-        ensure!(
-            !action.args.iter().any(|a| a.name == name),
-            "{name} already has a line"
-        );
-        action.args.push(Argument {
-            name: name.into(),
-            description: description.into(),
-            required: word == name,
-        });
-    } else {
-        let mut filter = Filter {
-            r#match: None,
-            types: None,
-        };
-        let mut args = rest.split_whitespace();
-        while let Some(w) = args.next() {
-            let types = if w == "--type" {
-                Some(args.next().context("--type needs a list")?)
-            } else {
-                w.strip_prefix("--type=")
-            };
-            if let Some(list) = types {
-                anyhow::ensure!(!list.is_empty(), "--type needs a list");
-                filter.types = Some(list.split(',').map(String::from).collect());
-            } else if filter.r#match.is_none() {
-                filter.r#match = Some(w.into())
-            } else {
-                bail!("@network takes [URL_PART] [--type LIST]")
-            }
-        }
-        action.network = Some(filter);
-    }
+    let name = word
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(word);
+    ensure!(!word.is_empty(), "@arg needs a name");
+    ensure!(
+        valid(name),
+        "an argument can't be called {name}; use letters, digits, - and _"
+    );
+    ensure!(
+        !action.args.iter().any(|a| a.name == name),
+        "{name} already has a line"
+    );
+    action.args.push(Argument {
+        name: name.into(),
+        description: description.into(),
+        required: word == name,
+    });
     Ok(())
 }
 fn placeholders(s: &str) -> impl Iterator<Item = &str> {
@@ -248,22 +226,17 @@ pub fn check(plugin: &str, a: &Action, args: &serde_json::Value) -> Result<()> {
 fn describes_actions_and_validates_arguments() {
     let p = parse(
         "demo",
-        "// @action load https://example.test/{id} Open\n// @arg text Required\n// @network abc --type fetch,document\n",
+        "// @action load https://example.test/{id} Open\n// @arg text Required\n",
     );
     let a = action(&p, "load").unwrap();
     assert_eq!(a.args[1].name, "id");
     assert!(!a.args[1].required);
-    assert_eq!(
-        a.network.as_ref().unwrap().types.as_ref().unwrap(),
-        &["fetch", "document"]
+    assert!(
+        parse("demo", "// @action load\n// @network")
+            .error
+            .unwrap()
+            .contains("@network was removed")
     );
-    let alt = parse(
-        "demo",
-        "// @action load\n// @network --type=fetch,document abc\n",
-    );
-    let filter = action(&alt, "load").unwrap().network.as_ref().unwrap();
-    assert_eq!(filter.r#match.as_deref(), Some("abc"));
-    assert_eq!(filter.types, a.network.as_ref().unwrap().types);
     for args in [
         serde_json::json!({}),
         serde_json::json!({"text":"a","id":""}),

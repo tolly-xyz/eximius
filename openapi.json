@@ -120,6 +120,16 @@
               }
             }
           },
+          "503": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "504": {
             "description": "Request failed",
             "content": {
@@ -242,6 +252,16 @@
             }
           },
           "502": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
             "description": "Request failed",
             "content": {
               "application/json": {
@@ -422,6 +442,16 @@
               }
             }
           },
+          "503": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "504": {
             "description": "Request failed",
             "content": {
@@ -564,6 +594,16 @@
               }
             }
           },
+          "503": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "504": {
             "description": "Request failed",
             "content": {
@@ -681,6 +721,16 @@
             }
           },
           "502": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
             "description": "Request failed",
             "content": {
               "application/json": {
@@ -836,6 +886,16 @@
               }
             }
           },
+          "503": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "504": {
             "description": "Request failed",
             "content": {
@@ -959,6 +1019,16 @@
             }
           },
           "502": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
             "description": "Request failed",
             "content": {
               "application/json": {
@@ -1104,6 +1174,16 @@
               }
             }
           },
+          "503": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "504": {
             "description": "Request failed",
             "content": {
@@ -1229,6 +1309,16 @@
             }
           },
           "502": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
             "description": "Request failed",
             "content": {
               "application/json": {
@@ -1365,6 +1455,16 @@
             }
           },
           "502": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
             "description": "Request failed",
             "content": {
               "application/json": {
@@ -1518,6 +1618,16 @@
               }
             }
           },
+          "503": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "504": {
             "description": "Request failed",
             "content": {
@@ -1643,6 +1753,16 @@
             }
           },
           "502": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
             "description": "Request failed",
             "content": {
               "application/json": {
@@ -1813,6 +1933,16 @@
               }
             }
           },
+          "503": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "504": {
             "description": "Request failed",
             "content": {
@@ -1948,6 +2078,16 @@
             }
           },
           "502": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
             "description": "Request failed",
             "content": {
               "application/json": {
@@ -2107,6 +2247,16 @@
               }
             }
           },
+          "503": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "504": {
             "description": "Request failed",
             "content": {
@@ -2234,6 +2384,16 @@
             }
           },
           "502": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
             "description": "Request failed",
             "content": {
               "application/json": {
@@ -2389,6 +2549,16 @@
               }
             }
           },
+          "503": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "504": {
             "description": "Request failed",
             "content": {
@@ -2526,6 +2696,16 @@
             }
           },
           "502": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
             "description": "Request failed",
             "content": {
               "application/json": {
@@ -2681,6 +2861,16 @@
               }
             }
           },
+          "503": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "504": {
             "description": "Request failed",
             "content": {
@@ -2818,6 +3008,16 @@
             }
           },
           "502": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
             "description": "Request failed",
             "content": {
               "application/json": {
@@ -2973,6 +3173,16 @@
               }
             }
           },
+          "503": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "504": {
             "description": "Request failed",
             "content": {
@@ -3110,6 +3320,16 @@
             }
           },
           "502": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
             "description": "Request failed",
             "content": {
               "application/json": {
@@ -3265,6 +3485,16 @@
               }
             }
           },
+          "503": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "504": {
             "description": "Request failed",
             "content": {
@@ -3400,6 +3630,16 @@
             }
           },
           "502": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
             "description": "Request failed",
             "content": {
               "application/json": {
@@ -3553,6 +3793,16 @@
               }
             }
           },
+          "503": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "504": {
             "description": "Request failed",
             "content": {
@@ -3591,7 +3841,9 @@
             "name": "id",
             "schema": {
               "type": "integer",
-              "minimum": 0
+              "format": "uint32",
+              "minimum": 0,
+              "maximum": 4294967295
             }
           },
           {
@@ -3599,7 +3851,9 @@
             "name": "after",
             "schema": {
               "type": "integer",
-              "minimum": 0
+              "format": "uint32",
+              "minimum": 0,
+              "maximum": 4294967295
             }
           },
           {
@@ -3744,6 +3998,16 @@
               }
             }
           },
+          "503": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "504": {
             "description": "Request failed",
             "content": {
@@ -3876,6 +4140,16 @@
               }
             }
           },
+          "503": {
+            "description": "Request failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "504": {
             "description": "Request failed",
             "content": {
@@ -3920,10 +4194,6 @@
           },
           "name": {
             "type": "string"
-          },
-          "network": {
-            "$ref": "#/components/schemas/Filter",
-            "nullable": true
           }
         },
         "additionalProperties": false
@@ -4056,6 +4326,10 @@
           "url"
         ],
         "properties": {
+          "capture": {
+            "$ref": "#/components/schemas/Filter",
+            "nullable": true
+          },
           "url": {
             "type": "string"
           }

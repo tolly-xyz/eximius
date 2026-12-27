@@ -24,6 +24,11 @@ zaty snapshot
 - If content loads late, use `zaty wait "Results"` instead of sleeping.
 - An error means that the step failed, except for a timeout: the action may still
   have happened. Check before you repeat anything that sends, buys or deletes.
+- For the first navigation use `zaty open URL --capture` and then `zaty network show`.
+  Add `--type document,fetch` to include the initial HTML.
+- Avoid following or recording two tabs at once. If both request the same URL
+  around the same time, zaty can silently attribute a response to the wrong tab,
+  even if you're only following one of them.
 - When the data you want arrives over the network, `zaty network start`, `zaty reload`
   and `zaty network show` can beat reading the page. Print single entries by number.
   If zaty says that the browser has to restart for that, ask the user first, unless

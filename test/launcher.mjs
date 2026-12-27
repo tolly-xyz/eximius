@@ -92,6 +92,14 @@ async function peer() {
             reply(current ? [tab, blank] : [tab]);
             break;
           case "open":
+            if (msg.command.args.capture) {
+              assert.ok(launch.network);
+              assert.deepEqual(msg.command.args, {
+                url:"https://example.test/path", capture:{match:"/api",types:["fetch","websocket"]},
+              });
+              reply({...tab,title:"capturing",current:true});
+              break;
+            }
             assert.equal(current, false);
             assert.equal(msg.command.args.url, "about:blank");
             current = true;
@@ -167,6 +175,8 @@ async function test() {
       if (!synced) await new Promise(resolve => setTimeout(resolve,50));
     }
     assert.ok(synced,"native host did not observe the NetLog marker");
+    const opened = await run("open", "https://example.test/path", "--capture", "--match", "/api", "--type=fetch,websocket");
+    assert.match(opened.stdout, /capturing/);
     await run("network", "start", "foo", "--type=fetch,websocket", "--tab", "4");
     await run("network", "start");
     await run("network", "start"); // reuse the current tab

@@ -94,7 +94,19 @@ async fn run() -> Result<()> {
         "{tab} isn't a tab; see `zaty tabs`"
     );
     let command = match cli.command {
-        Local::Open(options) => {
+        Local::Open(mut options) => {
+            let capture = if options.capture {
+                ensure!(address.is_some(), "--capture needs a URL");
+                let filter = Filter {
+                    r#match: options.url_part.take(),
+                    types: options.types.take(),
+                };
+                zatypota_common::validate_filter(&filter)?;
+                options.network = true;
+                Some(filter)
+            } else {
+                None
+            };
             launch::open(&profile, Some(&options), &mut tab).await?;
             let info = writeln!(
                 io::stdout(),
@@ -104,7 +116,7 @@ async fn run() -> Result<()> {
             );
             if let Some(url) = address {
                 let opened = launch::client(&profile)?
-                    .open_tab(timeout, &Open { url })
+                    .open_tab(timeout, &Open { url, capture })
                     .await?;
                 print_tab(&opened)?;
             }
@@ -169,10 +181,8 @@ async fn run() -> Result<()> {
         let (Some(name), Some(action)) = (plugin, action) else {
             return output::describe(&profile, &list, plugin.as_deref());
         };
-        if let Some(plugin) = list.iter().find(|v| v.name == *name)
-            && plugins::action(plugin, action)?.network.is_some()
-        {
-            launch::open(&profile, None, &mut tab).await?;
+        if let Some(plugin) = list.iter().find(|v| v.name == *name) {
+            plugins::action(plugin, action)?;
         }
     }
     ensure_running(&profile).await?;
@@ -193,7 +203,9 @@ async fn run() -> Result<()> {
                     )
                     .await?
             } else {
-                client.open_tab(timeout, &Open { url }).await?
+                client
+                    .open_tab(timeout, &Open { url, capture: None })
+                    .await?
             }
         }
         Browser::Back | Browser::Forward | Browser::Reload => {
@@ -385,6 +397,7 @@ async fn run() -> Result<()> {
                         timeout,
                         &Open {
                             url: "about:blank".into(),
+                            capture: None,
                         },
                     )
                     .await?;
@@ -405,9 +418,7 @@ async fn run() -> Result<()> {
                     return output::stream(stream, true).await;
                 }
                 Network::Show { number, after } => {
-                    let data = client
-                        .network(current, after, number.map(u64::from), timeout)
-                        .await?;
+                    let data = client.network(current, after, number, timeout).await?;
                     output::network(data.into_inner(), number, after)?;
                 }
             }

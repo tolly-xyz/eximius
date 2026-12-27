@@ -11,7 +11,7 @@
     "test:e2e": "node test/e2e.mjs",
     "postinstall": "wxt prepare",
     "codegen": "cargo run --locked -p zatypota-xtask",
-    "test:native": "cargo build --locked && node test/native.mjs && node test/launcher.mjs"
+    "test:native": "cargo build --locked && node test/native.mjs && node test/capture.mjs && node test/launcher.mjs"
   },
   "devDependencies": {
     "@types/chrome": "^0.0.280",

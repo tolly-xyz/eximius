@@ -1,5 +1,5 @@
 import { cancelAll, handle } from "@/lib/routes";
-import { input, readNetwork } from "@/lib/runs";
+import { input } from "@/lib/runs";
 import { actions } from "@/lib/tabs";
 import { connected, disconnected, receive } from "@/lib/traffic";
 
@@ -54,11 +54,8 @@ export default defineBackground(() => {
     // A plugin asking for what only we can give it.
     const tabId = sender.tab?.id;
     const { op, args = {}, who } = message;
-    if (tabId === undefined || !who || !(op === "network" || Object.hasOwn(actions, op))) return;
-    const answer =
-      op === "network"
-        ? readNetwork(who, args.after)
-        : input(tabId, who, () => actions[op](tabId, args));
+    if (tabId === undefined || !who || !Object.hasOwn(actions, op)) return;
+    const answer = input(tabId, who, () => actions[op](tabId, args));
     answer.then(
       (value) => reply({ value: value ?? null }),
       (error) => reply({ error: error.message }),

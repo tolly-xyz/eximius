@@ -1,9 +1,9 @@
 import { cdp, detach, openDialog, unlessDialog } from "./debugger";
 import { ANSWERED, HttpError, unlessAborted, waitTimeout } from "./errors";
-import { follow, getEntry, listCapture, startCapture, stopCapture, type Line } from "./network";
+import { cancelSaved, recording, requireNetwork, start, stopSaved } from "./traffic";
 import { callPage } from "./page";
 import { runPlugin } from "./plugins";
-import { takeTurn } from "./runs";
+import { takeTurn, type Line } from "./runs";
 import { checkAllowed } from "./settings";
 import {
   act,
@@ -31,10 +31,16 @@ type Reply = {
   body: string;
   base64?: boolean;
   more?: boolean;
+  capture?: number;
 };
 
 /** About how much of a long reply goes to the host at once; it takes 64 MiB at most. */
 const PART = 1 << 20;
+
+// Acknowledgement only. Rust reads the data locally.
+class Capture {
+  constructor(readonly id: number, readonly live: boolean) {}
+}
 
 /** For replies that aren't JSON. */
 class Raw {
@@ -77,9 +83,37 @@ async function answerDialog(tabId: number, { accept, text }: Answer) {
   await cdp(tabId, "Page.handleJavaScriptDialog", { accept, promptText: text });
 }
 
+// openTab runs the callback after checking site permissions and before navigation.
+async function openRecording(url: string, id: number, signal: AbortSignal) {
+  requireNetwork();
+  let created: number | undefined;
+  const discard = () => {
+    if (created === undefined || signal.reason === ANSWERED) return;
+    stopSaved(created);
+    void closeTab(created).catch(() => {});
+    created = undefined;
+  };
+  try {
+    const tab = await openTab(url, async tabId => {
+      created = tabId;
+      signal.throwIfAborted();
+      signal.addEventListener("abort", discard, { once: true });
+      await start(tabId, id, false, signal);
+    });
+    signal.throwIfAborted();
+    await setCurrentTab(tab.id!);
+    return await describe(tab);
+  } catch (error) {
+    discard();
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", discard);
+  }
+}
+
 /** The host owns HTTP and validation. Only the extension can check live tab state. */
 async function dispatch(
-  { command: cmd, tab: target, timeout }: Request,
+  { id, command: cmd, tab: target, timeout }: Request,
   signal: AbortSignal,
   live: () => void,
 ): Promise<unknown> {
@@ -87,6 +121,7 @@ async function dispatch(
     case "tabs":
       return Promise.all((await chrome.tabs.query({})).map(describe));
     case "open":
+      if (cmd.args.capture) return openRecording(cmd.args.url, id, signal);
       return describe(await openTab(cmd.args.url, setCurrentTab));
     case "run": {
       const { plugin, name, action, args, tab, current, logs } = cmd.args;
@@ -145,16 +180,15 @@ async function dispatch(
       case "eval":
         return evaluate(tabId, cmd.args);
       case "start":
-        return startCapture(tabId, cmd.args, signal);
+        return start(tabId, id, false, signal);
       case "follow":
+        await start(tabId, id, true, signal);
         live();
-        return follow(tabId, cmd.args, signal);
+        return new Capture(id, true);
       case "network":
-        return cmd.args.id === undefined
-          ? listCapture(tabId, cmd.args.after ?? 0)
-          : getEntry(tabId, cmd.args.id);
+        return new Capture(await recording(tabId, cmd.args.id === undefined, signal), false);
       case "stop":
-        return stopCapture(tabId);
+        return stopSaved(tabId);
       default:
         return cmd satisfies never;
     }
@@ -192,7 +226,11 @@ export const cancelAll = () => [...calls.keys()].forEach((id) => finish(id, CANC
 /** Does what the host asks, and gives the reply or the next part of it. */
 export async function handle(message: Message): Promise<(Reply & { id: number }) | undefined> {
   const { id } = message;
-  if (message.cancel) return void finish(id, CANCELLED);
+  if (message.cancel) {
+    finish(id, CANCELLED);
+    cancelSaved(id);
+    return;
+  }
   if (!message.next) calls.set(id, { abort: new AbortController() });
   const call = calls.get(id);
   if (!call) return; // it was cancelled
@@ -216,6 +254,15 @@ async function firstPart(call: Call, request: Request): Promise<Reply> {
   call.timer = setTimeout(() => call.abort.abort(new HttpError(504, late)), request.timeout);
   const live = () => request.explicit || clearTimeout(call.timer);
   const result = await unlessAborted(signal, dispatch(request, signal, live));
+  if (result instanceof Capture) {
+    return {
+      status: 200,
+      type: result.live ? "application/x-ndjson" : "application/json",
+      body: "",
+      more: result.live,
+      capture: result.id,
+    };
+  }
   if (isStream(result)) {
     call.parts = inParts(result);
     return { status: 200, type: "application/x-ndjson", body: "", more: true };

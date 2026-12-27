@@ -129,6 +129,10 @@ curl -H "Authorization: Bearer $ZATY_TOKEN" $ZATY_URL/tabs
 or leave both to `zaty call GET /tabs`. Bodies are JSON objects, and errors look
 like `{"error": "…", "status": 404}`. Add `?timeout=MS` to any request (default 30000).
 
+Each host allows 128 active browser requests, including open streams. If all
+slots are in use, new browser requests return 503 before reaching the extension.
+Close an idle stream or wait for a request to finish before retrying.
+
 `POST /tabs/ID/wait` uses the full request timeout. If the condition is still
 unmet, the server returns 504 and `zaty wait` exits with status 124.
 
@@ -137,7 +141,7 @@ unmet, the server returns 504 and `zaty wait` exits with status 124.
 | Request | Body or query |
 | --- | --- |
 | `GET /tabs` | |
-| `POST /tabs` | `url`; opens its own window and becomes the current tab |
+| `POST /tabs` | `url` and optional `capture` filter. Opens a new window and selects the tab |
 | `GET`, `DELETE /tabs/ID` | |
 | `POST /tabs/ID/use` | makes it the current tab |
 | `POST /tabs/ID/navigate` | `url`, or `to`: `back`, `forward`, `reload` |
@@ -170,9 +174,16 @@ the way, the last one is an error like the above.
 
 ### Recording traffic
 
+> **Avoid following or recording two tabs at once if they may request the same URL.**
+> Zaty matches tab information from the extension to responses in Chromium's network
+> log. If two tabs request the same URL at about the same time and the responses
+> look alike, a stream or saved recording can silently include the other tab's
+> response body. This can happen even if you follow only one tab. If attribution
+> matters, close other tabs that might make the same requests.
+
 `network` only works in a browser that was opened for it, because that has
 [a cost](#what-pages-can-see). `zaty open --network` does that. `zaty network start` and
-`follow`, and plugins with a `@network` line, do it too if the browser isn't open yet.
+`follow` do it too if the browser isn't open yet.
 If it is, they ask before they restart it, or fail if there's nobody to ask. Its tabs
 open again, with their history and sign-ins. `zaty open --restart` goes back to a browser
 that doesn't record, in the same way. Over HTTP, `network` answers with a 409 until then.
@@ -185,10 +196,42 @@ connections that were already open. The last 200 responses and 1000 messages are
 and reading them doesn't remove them. If something can't be recorded, its entry says so
 in `missing`.
 
+Full entries include `type`, `url` and `body`. Responses include `method` and `status`.
+Messages include `direction` (`sent` or `received`). A binary body has `base64: true`.
+
+Each tab has one saved recording. Starting again replaces it and resets its
+entry numbers. Pass the last number you read as `?after=N` to get newer entries.
+The response's `missing` count tells you how many have already been evicted.
+
+Each `?follow` request has its own filters and queue. Closing it leaves other
+followers and the saved recording alone. A slow follower gets a log line with
+the number of entries it missed when its queue exceeds roughly 50 MB.
+
+To record from the first request, use `zaty open URL --capture`. This enables
+`--network` and starts a saved recording before navigating. Add `--match /api` or
+`--type document,fetch` to choose what to keep. Include `document` for the initial HTML.
+
+Over HTTP, send `POST /tabs` with the URL and a `capture` object. Use `{}` for
+the default filter. The response is the usual tab. Read the recording with
+`GET /tabs/ID/network` using the returned id.
+
+```json
+{"url":"https://example.com/","capture":{"types":["document","fetch","websocket"]}}
+```
+
+To observe an action on an existing tab, wait for the HTTP 200 headers from
+`GET /tabs/ID/network?follow` before issuing the command. The headers confirm
+the stream is ready even if no traffic has arrived. With the Rust client,
+await `follow` before performing the action.
+
 Traffic comes from Chromium's own log of it, which only starts with the browser. Zaty throws
 away what nobody asked for, and never saves any of it. What a page finds in its memory
 or in its service worker's storage doesn't cross the network, so it isn't recorded. What
 a site's shared and service workers do is recorded for all of its tabs.
+
+If the host falls too far behind on tab information, it stops all captures
+and discards saved recordings to avoid matching responses with incomplete data.
+Other commands keep working. Use `zaty open --network --restart` to record again.
 
 If Chromium ever changes that log, or restarts part of itself, recording stops with an
 error, and the rest goes on working. The log needs `mkfifo`, which Linux and macOS

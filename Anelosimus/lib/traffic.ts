@@ -20,58 +20,12 @@ const KINDS: Record<string, string> = {
   xmlhttprequest: "fetch",
   websocket: "websocket",
 };
-export const ALL_TYPES = [...new Set([...Object.values(KINDS), "eventsource", "other"])];
-
-export type Entry = {
-  type: string;
-  url: string;
-  // responses
-  method?: string;
-  status?: number;
-  mime?: string;
-  // WebSocket messages and server-sent events
-  direction?: "received" | "sent";
-  event?: string;
-  // both
-  body?: string;
-  base64?: boolean;
-  /** why there's no body, or why there won't be more messages */
-  missing?: string;
-};
-
-/** Someone who wants part of a tab's traffic. */
-export type Capture = {
-  wants(type: string, url: string): boolean;
-  add(entry: Entry): void;
-  /** Called if there won't be more. */
-  end(why: string): void;
-  /** whether someone's waiting for what comes, rather than asking later */
-  live: boolean;
-};
-
-type Request = Entry & { tabId: number; initiator?: string; charset?: string };
-/** A response that we asked zaty for. */
-type Claim = {
-  request: Request;
-  takers: Capture[];
-  /** whether it's a connection that keeps sending messages */
-  lasting: boolean;
-  /** Bodies that are too long for one message arrive in parts. */
-  parts: string[];
-  lost?: string;
-};
-type News = {
-  of: number;
-  began?: number;
-  direction?: Entry["direction"];
-  event?: string;
-  body?: string;
-  base64?: boolean;
-  more?: boolean;
-  missing?: string;
-  lost?: string;
-  done?: boolean;
-};
+// The host holds filters and payloads. Here we only know which tab a
+// request belongs to and which captures are attached to that tab.
+type Capture = { id: number; tabId: number; live: boolean; after?: number };
+type Request = { type: string; url: string; tabId: number; initiator?: string };
+type Claim = { request: Request; takers: Capture[]; lost?: string };
+type News = { of: number; lost?: string };
 type Synced = { synced: number; line: number; problem?: string };
 
 const BROKEN =
@@ -84,14 +38,16 @@ const CHECK_INTERVAL = 10_000;
 type Host = { send(message: object): void; pushUrl: string; pushing?: boolean };
 let host: Host | undefined;
 let allowed = false;
+let failure: string | undefined;
 let lastId = 0;
+const saved = new Map<number, Capture>();
 const claims = new Map<number, Claim>();
 const syncs = new Map<number, (answer: Synced) => void>();
-/** by tab, with the number of the log line after which each began */
-const captures = new Map<number, Map<Capture, number>>();
+const captures = new Map<number, Set<Capture>>();
 
 /** Without a path, this browser wasn't opened to record traffic. */
 export function connected(port: chrome.runtime.Port, number: number, path: string | undefined) {
+  failure = undefined;
   allowed = path !== undefined;
   if (!allowed) return;
   const event = chrome.webRequest.onResponseStarted;
@@ -105,14 +61,12 @@ export function connected(port: chrome.runtime.Port, number: number, path: strin
 export function disconnected() {
   host = undefined;
   for (const tabId of [...captures.keys()]) endAll(tabId, "the recording ended, because zaty had to restart");
-  for (const [id, claim] of claims) {
-    if (claim.lasting) claim.lost = "it was opened before zaty had to restart; reload the page";
-    else claims.delete(id);
-  }
+  for (const claim of claims.values())
+    claim.lost = "it was opened before zaty had to restart; reload the page";
 }
 
 /** Has everything that happened until now delivered, and says where the log is then. */
-export async function sync(signal?: AbortSignal): Promise<number> {
+async function sync(signal?: AbortSignal): Promise<number> {
   if (!host) throw new HttpError(502, BROKEN);
   push(host);
   const id = ++lastId;
@@ -122,6 +76,7 @@ export async function sync(signal?: AbortSignal): Promise<number> {
   try {
     host.send({ sync: id });
     const { line, problem } = await (signal ? unlessAborted(signal, promise) : promise);
+    if (failure) throw new HttpError(503, failure);
     if (problem) throw new HttpError(502, problem);
     return line;
   } finally {
@@ -147,19 +102,26 @@ async function push(to: Host) {
 }
 
 function tellMode() {
-  const all = [...captures.values()].flatMap((some) => [...some.keys()]);
+  const all = [...captures.values()].flatMap((some) => [...some]);
   host?.send({ mode: { recording: all.length > 0, following: all.some(({ live }) => live) } });
 }
 
-/** Records from when this is done. */
-export async function start(tabId: number, capture: Capture, signal: AbortSignal) {
+export function requireNetwork() {
+  if (failure) throw new HttpError(503, failure);
   if (!allowed) throw new HttpError(409, NOT_OPENED);
+}
+
+/** Records from when this is done. */
+export async function start(tabId: number, id: number, live: boolean, signal: AbortSignal) {
+  requireNetwork();
+  const capture: Capture = { id, tabId, live };
   signal.throwIfAborted();
   await attach(tabId); // as pages that aren't in front may be asleep
   signal.throwIfAborted();
-  const some = captures.get(tabId) ?? new Map<Capture, number>();
-  captures.set(tabId, some.set(capture, Infinity));
-  const cancel = () => stop(tabId, capture);
+  requireNetwork();
+  const some = captures.get(tabId) ?? new Set<Capture>();
+  captures.set(tabId, some.add(capture));
+  const cancel = () => stop(tabId, capture, signal.reason?.message, signal.reason?.status);
   signal.addEventListener("abort", cancel, { once: true });
   try {
     tellMode();
@@ -170,14 +132,17 @@ export async function start(tabId: number, capture: Capture, signal: AbortSignal
       if (!some.has(capture)) throw new HttpError(409, "recording ended during startup");
     };
     check();
-    some.set(capture, line);
+    capture.after = line;
     for (const [id, claim] of claims) {
-      if (!claim.lasting) continue;
       await assign(id, claim);
       check();
     }
     // A saved capture outlives the request that started it.
-    if (!capture.live) signal.removeEventListener("abort", cancel);
+    if (!live) {
+      signal.removeEventListener("abort", cancel);
+      stopSaved(tabId);
+      saved.set(tabId, capture);
+    }
   } catch (error) {
     signal.removeEventListener("abort", cancel);
     cancel();
@@ -185,22 +150,45 @@ export async function start(tabId: number, capture: Capture, signal: AbortSignal
   }
 }
 
-export function stop(tabId: number, capture: Capture) {
+export async function recording(tabId: number, flush: boolean, signal: AbortSignal) {
+  if (failure) throw new HttpError(503, failure);
+  const capture = saved.get(tabId);
+  if (!capture) throw new HttpError(409, "nothing is being recorded in this tab; start that first");
+  if (flush) await sync(signal);
+  if (capture !== saved.get(tabId)) throw new HttpError(409, "recording ended during read");
+  return capture.id;
+}
+
+// A cancel can arrive after start/open has replied and the call is gone.
+// Only undo the recording created by that call, never a later replacement.
+export function cancelSaved(id: number) {
+  for (const capture of saved.values()) {
+    if (capture.id === id) return stop(capture.tabId, capture);
+  }
+}
+
+export function stopSaved(tabId: number) {
+  const capture = saved.get(tabId);
+  if (capture) stop(tabId, capture);
+}
+
+function stop(tabId: number, capture: Capture, reason?: string, signalStatus = 409) {
   const some = captures.get(tabId);
   if (!some?.delete(capture)) return;
   if (!some.size) captures.delete(tabId);
+  if (saved.get(tabId) === capture) saved.delete(tabId);
+  host?.send({ end: { id: capture.id, reason, status: signalStatus } });
   for (const [id, claim] of claims) {
     if (!claim.takers.includes(capture)) continue;
     claim.takers = claim.takers.filter((taker) => taker !== capture);
-    if (claim.lasting && !claim.takers.length) host?.send({ want: { id, on: false } });
+    host?.send({ want: { id, targets: targets(claim.takers) } });
   }
   tellMode();
 }
 
 function endAll(tabId: number, why: string) {
   for (const capture of [...(captures.get(tabId)?.keys() ?? [])]) {
-    stop(tabId, capture);
-    capture.end(why);
+    stop(tabId, capture, why);
   }
 }
 
@@ -210,26 +198,32 @@ chrome.debugger.onDetach.addListener(({ tabId }) => {
 
 // Someone who waits for traffic has to know if it can't come.
 setInterval(() => {
-  const live = [...captures].filter(([, some]) => [...some.keys()].some(({ live }) => live));
+  const live = [...captures].filter(([, some]) => [...some].some(({ live }) => live));
   if (live.length) sync().catch((error) => live.forEach(([tabId]) => endAll(tabId, error.message)));
 }, CHECK_INTERVAL);
 
 const originOf = (url: string | undefined) => (url && URL.canParse(url) ? new URL(url).origin : undefined);
 
 function isActive(capture: Capture) {
-  return [...captures.values()].some((some) => some.has(capture));
+  return captures.get(capture.tabId)?.has(capture) && capture.after !== undefined;
 }
-/** Who wants it. Shared and service workers have no tab, but they do have an origin. */
-function takersIn(tabId: number, { type, url }: Request) {
-  return [...(captures.get(tabId)?.keys() ?? [])].filter((capture) => capture.wants(type, url));
+
+function takersIn(tabId: number) {
+  return [...(captures.get(tabId) ?? [])].filter(isActive);
 }
+
+// Include the start marker for each observer. Two callers can have
+// different cutoffs even when they requested the same URL on the same tab.
+const targets = (some: Capture[]) => Object.fromEntries(some.map(t => [t.id, t.after]));
+
+/** Shared and service workers have no tab, but they do have an origin. */
 async function takersOf(request: Request): Promise<Capture[]> {
-  if (request.tabId >= 0) return takersIn(request.tabId, request);
+  if (request.tabId >= 0) return takersIn(request.tabId);
   const found = [];
   for (const tabId of [...captures.keys()]) {
     const tab = await chrome.tabs.get(tabId).catch(() => undefined);
     if ([tab?.url, tab?.pendingUrl].some((url) => url && originOf(url) === request.initiator))
-      found.push(...takersIn(tabId, request));
+      found.push(...takersIn(tabId));
   }
   return found;
 }
@@ -242,12 +236,11 @@ async function assign(id: number, claim: Claim) {
   claim.takers = takers.filter(isActive);
   if (claim.lost) {
     for (const taker of claim.takers) if (!before.includes(taker)) report(taker, claim);
-  } else if (!before.length !== !claim.takers.length)
-    host?.send({ want: { id, on: claim.takers.length > 0 } });
+  } else host?.send({ want: { id, targets: targets(claim.takers) } });
 }
 
 function report(taker: Capture, { request: { type, url }, lost }: Claim) {
-  taker.add({ type, url, missing: `messages of this connection can't be recorded: ${lost}` });
+  host?.send({ lost: { target: taker.id, type, url, reason: lost } });
 }
 
 function onResponse(details: chrome.webRequest.WebResponseCacheDetails) {
@@ -260,15 +253,15 @@ function onResponse(details: chrome.webRequest.WebResponseCacheDetails) {
   const headers = details.responseHeaders ?? [];
   const content = headers.find(({ name }) => name.toLowerCase() === "content-type")?.value ?? "";
   const mime = content.split(";")[0].trim().toLowerCase();
-  const charset = /;\s*charset\s*=\s*"?([^\s;"]+)/i.exec(content)?.[1];
   const type = mime === "text/event-stream" ? "eventsource" : (KINDS[details.type] ?? "other");
-  const request: Request = { type, url, method, status, mime, charset, tabId, initiator };
+  const request: Request = { type, url, tabId, initiator };
   const lasting = type === "eventsource" || type === "websocket";
   if (!lasting && !captures.size) return;
 
   const id = ++lastId;
   const ask = (takers: Capture[]) => {
-    claims.set(id, { request, takers, lasting, parts: [] });
+    takers = takers.filter(isActive);
+    if (lasting) claims.set(id, { request, takers });
     host?.send({
       claim: {
         id,
@@ -278,71 +271,36 @@ function onResponse(details: chrome.webRequest.WebResponseCacheDetails) {
         // Those without a value aren't valid text, and the log writes them differently.
         headers: headers.flatMap(({ name, value }) => (/^[\x20-\x7e]*$/.test(value ?? "\0") ? [[name, value]] : [])),
         cached: fromCache,
-        wanted: takers.length > 0,
-        // An identical one from before may be there too, if nobody wanted that.
-        after: lasting ? 0 : Math.min(...takers.map(sinceIn).map((line) => (line < Infinity ? line : 0))),
+        type,
+        mime,
+        targets: targets(takers),
       },
     });
   };
   if (tabId >= 0) {
-    const takers = takersIn(tabId, request);
-    if (lasting || takers.length) ask(takers);
+    const takers = takersIn(tabId);
+    // Claim identical responses in other tabs too, so they cannot satisfy a later match.
+    ask(takers);
   } else if (lasting) {
     // Even if nobody wants it now, someone may later.
     ask([]);
     assign(id, claims.get(id)!);
-  } else takersOf(request).then((takers) => {
-    const active = takers.filter(isActive);
-    if (active.length) ask(active);
-  });
+  } else takersOf(request).then(ask);
 }
 
 /** What zaty says about traffic. */
-export function receive(message: News | Synced) {
+export function receive(message: News | Synced | { failed: string }) {
+  if ("failed" in message) {
+    failure = message.failed;
+    host = undefined;
+    for (const [synced, resolve] of syncs) resolve({ synced, line: 0, problem: failure });
+    for (const tabId of [...captures.keys()]) endAll(tabId, failure);
+    claims.clear();
+    return;
+  }
   if ("synced" in message) return syncs.get(message.synced)?.(message);
   const claim = claims.get(message.of);
   if (!claim) return;
-  const { request, takers } = claim;
-  if (message.body !== undefined) claim.parts.push(message.body);
-  if (message.more) return;
-  const text = message.body === undefined ? undefined : claim.parts.join("");
-  claim.parts = [];
-
-  const { type, url, method, status, mime } = request;
-  if (message.direction) {
-    const { direction, event, base64 } = message;
-    for (const taker of takers) taker.add({ type, url, direction, event, body: text, base64 });
-  } else if (claim.lasting) {
-    claim.lost = message.lost ?? message.missing;
-    if (claim.lost) for (const taker of takers) report(taker, claim);
-  } else if (text !== undefined || message.missing) {
-    const content = text === undefined ? { missing: message.missing } : decode(text, message.base64, request);
-    for (const taker of takers) {
-      // Whoever only started since doesn't want an answer from before.
-      if (message.began === undefined || message.began > sinceIn(taker)) taker.add({ type, url, method, status, mime, ...content });
-    }
-  }
-  if (message.done && !claim.lost) claims.delete(message.of);
-}
-
-const sinceIn = (capture: Capture) =>
-  [...captures.values()].find((some) => some.has(capture))?.get(capture) ?? Infinity;
-
-const BINARY = /^(image\/(?!svg)|audio\/|video\/|font\/)|octet-stream|protobuf|grpc|wasm|zip|pdf/;
-
-/** Bodies are text if that's what they're meant to be, whatever their bytes look like. */
-function decode(body: string, base64: boolean | undefined, { mime = "", charset }: Request) {
-  if (!base64 && !BINARY.test(mime)) return { body };
-  if (!base64) return { body: toBase64(body), base64: true };
-  if (charset || mime.startsWith("text/"))
-    try {
-      return { body: new TextDecoder(charset ?? "windows-1252").decode(Uint8Array.from(atob(body), (c) => c.charCodeAt(0))) };
-    } catch {} // an unknown charset
-  return { body, base64 };
-}
-
-function toBase64(text: string) {
-  let bytes = "";
-  for (const byte of new TextEncoder().encode(text)) bytes += String.fromCharCode(byte);
-  return btoa(bytes);
+  if (message.lost) claim.lost = message.lost;
+  else claims.delete(message.of);
 }

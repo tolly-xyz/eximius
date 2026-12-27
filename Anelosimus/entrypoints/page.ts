@@ -321,18 +321,6 @@ export default defineUnlistedScript(() => {
     };
 
     /**
-     * What an action's `@network` line asks for, from the start of the recording
-     * and without end.
-     */
-    async function* network() {
-      for (let after = 0; ; ) {
-        const { entries, last } = await ask("network")({ after });
-        yield* entries;
-        after = last;
-      }
-    }
-
-    /**
      * The elements that match, now and as they appear, without end. The key says
      * which are the same: pages often replace an element with a copy. One without
      * a key yet is left for later.
@@ -355,7 +343,6 @@ export default defineUnlistedScript(() => {
     return {
       sleep,
       wait,
-      network,
       added,
       click: act("click"),
       hover: act("hover"),

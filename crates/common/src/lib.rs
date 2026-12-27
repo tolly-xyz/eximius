@@ -39,6 +39,24 @@ pub struct Extension {
     pub sites: Vec<String>,
 }
 
+pub fn validate_filter(f: &zatypota_api::Filter) -> anyhow::Result<()> {
+    const TYPES: &str =
+        "document, stylesheet, image, media, font, script, fetch, websocket, eventsource, other";
+    if let Some(types) = &f.types {
+        ensure!(
+            !types.is_empty(),
+            "types must be a list with at least one type"
+        );
+        for t in types {
+            ensure!(
+                t == "all" || TYPES.split(", ").any(|v| v == t),
+                "unknown type {t}; use {TYPES} or all"
+            )
+        }
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Launch {
     pub browser: String,

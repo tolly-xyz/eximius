@@ -164,6 +164,7 @@ pub enum Browser {
     /// record fetches and live messages, list them, or print one in full; follow prints each in full as it comes
     #[command(
         override_usage = "zaty network start [URL_PART] [--type=…] | show [NUMBER] [--after=…] | stop | follow [URL_PART] [--type=…]",
+        after_help = CAPTURE_WARNING,
         subcommand
     )]
     Network(Network),
@@ -196,6 +197,15 @@ pub struct OpenOptions {
     pub headed: bool,
     #[arg(long)]
     pub network: bool,
+    /// Record traffic in the new tab from its first request (implies --network)
+    #[arg(long)]
+    pub capture: bool,
+    /// Only record URLs containing this string
+    #[arg(long = "match", requires = "capture")]
+    pub url_part: Option<String>,
+    /// Comma-separated traffic types for --capture
+    #[arg(long = "type", value_delimiter = ',', requires = "capture")]
+    pub types: Option<Vec<String>>,
     #[arg(long)]
     pub restart: bool,
     #[arg(long)]
@@ -243,15 +253,20 @@ pub enum Dialog {
     Dismiss,
 }
 
+const CAPTURE_WARNING: &str = "Avoid following or recording two tabs at once. If both request the same URL at about\n\
+    the same time, zaty can show the wrong tab's response even if you follow only one.";
+
 #[derive(Subcommand)]
 pub enum Network {
+    #[command(after_help = CAPTURE_WARNING)]
     Start(Capture),
     Show {
         number: Option<u32>,
         #[arg(long)]
-        after: Option<u64>,
+        after: Option<u32>,
     },
     Stop,
+    #[command(after_help = CAPTURE_WARNING)]
     Follow(Capture),
 }
 

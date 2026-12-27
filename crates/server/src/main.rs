@@ -1,4 +1,6 @@
 mod bridge;
+mod capture;
+mod response;
 mod routes;
 mod traffic;
 use anyhow::Context;
@@ -102,7 +104,7 @@ async fn handle(app: &App, req: Request<Incoming>) -> Result<Response> {
     })?;
     let request = routes::parse(app, method, path, query, &body, timeout)?;
     let start = std::time::Instant::now();
-    let res = app.bridge.send(request).await?;
+    let res = response::respond(&app.bridge, request).await?;
     eprintln!(
         "{method} {path} {} {}ms",
         res.status(),

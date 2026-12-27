@@ -18,7 +18,8 @@ const digest = data => createHash("sha256").update(data).digest();
 const hex = data => digest(data).toString("hex");
 
 async function peer() {
-  if (cmd.includes("--version")) return console.log("Chromium 140.0.0.0");
+  const version = process.env.TEST_BROWSER_VERSION || "Chromium 140.0.0.0";
+  if (cmd.includes("--version")) return console.log(version);
   const launch = read(join(profile, "launch.json"));
   const { path, allowed_origins } = read(join(launch.user_data_dir, host));
   assert.ok(path.endsWith("/zaty-server"));
@@ -29,9 +30,22 @@ async function peer() {
   assert.deepEqual(allowed_origins, ["chrome-extension://" + id + "/"]);
   assert.ok(statSync(join(root, m.background.service_worker)).size > 100);
   assert.equal(m.permissions.includes("webRequest"), launch.network);
-  assert.deepEqual(read(join(root, "settings.json")), {sites: ["example.test"]});
-  assert.ok(cmd.includes("--headless=new"));
-  assert.ok(cmd.includes("--from-profile"));
+  if (version.startsWith("Google Chrome ")) {
+    assert.ok(!cmd.some(arg => arg.startsWith("--load-extension=")));
+    if (process.platform === "linux") {
+      const prof = cmd.find(arg => arg.startsWith("--profile-directory="))?.slice(20) || "Default";
+      const prefs = read(join(launch.user_data_dir, prof, "Preferences"));
+      assert.equal(prefs.extensions.ui.developer_mode, true);
+      assert.equal(prefs.extensions.settings[id].location, 4);
+      assert.equal(prefs.extensions.settings[id].newAllowFileAccess, true);
+      assert.equal(prefs.extensions.settings[id].path, root);
+    }
+  } else {
+    assert.ok(cmd.includes("--load-extension=" + root));
+    assert.deepEqual(read(join(root, "settings.json")), {sites: ["example.test"]});
+    assert.ok(cmd.includes("--headless=new"));
+    assert.ok(cmd.includes("--from-profile"));
+  }
   let fd;
   if (launch.network) {
     fd = openSync(join(profile, "traffic/log"), "w");
@@ -183,7 +197,17 @@ async function test() {
     await run("close-tab");
     assert.equal((await run("network", "follow")).stdout, "42\n");
     await run("close");
-    console.log("ok    profile, manifest, restart, identity, NetLog sync and EOF, capture tab selection");
+
+    // Branded Google Chrome omits --load-extension and registers via Preferences on Linux.
+    const chromeExe = join(base, "google-chrome-stable");
+    writeFileSync(chromeExe, '#!/bin/sh\nTEST_BROWSER_VERSION="Google Chrome 159.0.8154.112" exec "$TEST_NODE" "$TEST_SCRIPT" --peer "$@"\n', {mode:0o700});
+    await run("open", "chrome-prof", "--headless", "--browser", chromeExe, "--", "--profile-directory=Work");
+    assert.match((await run("-p", "chrome-prof", "tabs")).stdout, /ready/);
+    await run("close", "chrome-prof");
+    // Switching an existing profile dir from Chrome to Chromium is rejected.
+    await assert.rejects(run("open", "chrome-prof", "--headless", "--browser", executable), /created for chrome/);
+
+    console.log("ok    profile, manifest, restart, identity, NetLog sync and EOF, capture tab selection, Chrome registration");
   } catch (e) {
     console.error(readFileSync(join(dir,"log"),"utf8"));
     throw e;

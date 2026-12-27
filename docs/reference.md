@@ -164,6 +164,13 @@ Close an idle stream or wait for a request to finish before retrying.
 `POST /tabs/ID/wait` uses the full request timeout. If the condition is still
 unmet, the server returns 504 and `zaty wait` exits with status 124.
 
+`POST /tabs/ID/eval` always has a deadline (default 30000 ms, up to 600000 ms);
+use [background jobs](#jobs-api) for indefinite execution. Timing out or
+disconnecting prevents dispatch during setup and stops waiting after dispatch,
+discarding any late result without interrupting unrelated work in the tab.
+JavaScript already dispatched to the page may continue running and side effects
+may still occur.
+
 `ID` is a tab's number, or `current`. A `target` is a ref or a CSS selector.
 
 | Request | Body or query |

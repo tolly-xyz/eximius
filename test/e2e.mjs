@@ -277,6 +277,73 @@ const tests = {
     }
   },
 
+  async "foreground eval cancellation does not interrupt simultaneous work"() {
+    const { id } = await ok("POST", "/tabs", { url: home });
+    const tab = String(id);
+    try {
+      // Explicit short deadline on a pending promise fails 504/124 while a
+      // simultaneous eval on the same tab still completes cleanly.
+      const peer = ok("POST", `/tabs/${tab}/eval`, {
+        expression: `new Promise(resolve => {
+          document.addEventListener("peer-done", () => resolve("peer-ok"), { once: true });
+          document.title = "peer-armed";
+        })`,
+      });
+      await until("peer eval armed", async () => (await ok("GET", "/tabs/" + tab)).title === "peer-armed");
+      const timedOut = await shell(
+        `"$zaty" eval --tab ${tab} --timeout 250 'new Promise(resolve => {
+          document.addEventListener("late-timeout", () => {
+            document.title = "timed-out-ran";
+            resolve("late");
+          }, { once: true });
+          document.title = "timeout-armed";
+        })'`,
+      );
+      assert.equal(timedOut.code, 124);
+      assert.equal((await ok("GET", "/tabs/" + tab)).title, "timeout-armed");
+      await ok("POST", `/tabs/${tab}/eval`, {
+        expression: 'document.dispatchEvent(new Event("late-timeout")); document.dispatchEvent(new Event("peer-done"))',
+      });
+      assert.equal(await peer, "peer-ok");
+      assert.equal((await ok("GET", "/tabs/" + tab)).title, "timed-out-ran");
+
+      // Disconnecting before any reply abandons only that call; simultaneous
+      // work and subsequent calls continue normally, even if the abandoned promise resolves late.
+      const concurrent = ok("POST", `/tabs/${tab}/eval`, {
+        expression: `new Promise(resolve => {
+          document.addEventListener("concurrent-done", () => resolve("concurrent-ok"), { once: true });
+          document.title = "concurrent-armed";
+        })`,
+      });
+      await until("concurrent eval armed", async () => (await ok("GET", "/tabs/" + tab)).title === "concurrent-armed");
+      const controller = new AbortController();
+      const disconnected = fetch(`http://127.0.0.1:${port}/tabs/${tab}/eval`, {
+        method: "POST",
+        headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+        body: JSON.stringify({
+          expression: `new Promise(resolve => {
+            document.addEventListener("late-disconnect", () => {
+              document.title = "disconnected-ran";
+              resolve("late");
+            }, { once: true });
+            document.title = "disconnect-armed";
+          })`,
+        }),
+        signal: controller.signal,
+      });
+      await until("disconnect eval armed", async () => (await ok("GET", "/tabs/" + tab)).title === "disconnect-armed");
+      controller.abort();
+      await assert.rejects(disconnected, { name: "AbortError" });
+      await ok("POST", `/tabs/${tab}/eval`, {
+        expression: 'document.dispatchEvent(new Event("late-disconnect")); document.dispatchEvent(new Event("concurrent-done"))',
+      });
+      assert.equal(await concurrent, "concurrent-ok");
+      assert.equal((await ok("GET", "/tabs/" + tab)).title, "disconnected-ran");
+    } finally {
+      await ok("DELETE", "/tabs/" + tab);
+    }
+  },
+
   async "only authorized local clients get an answer"() {
     const host = `Host: 127.0.0.1:${port}`;
     const auth = `Authorization: Bearer ${token}`;

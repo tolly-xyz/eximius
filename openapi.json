@@ -4052,6 +4052,10 @@
           "url"
         ],
         "properties": {
+          "capture": {
+            "$ref": "#/components/schemas/Filter",
+            "nullable": true
+          },
           "url": {
             "type": "string"
           }

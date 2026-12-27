@@ -103,10 +103,14 @@ function tellMode() {
   host?.send({ mode: { recording: all.length > 0, following: all.some(({ live }) => live) } });
 }
 
+export function requireNetwork() {
+  if (!allowed) throw new HttpError(409, NOT_OPENED);
+}
+
 /** Records from when this is done. */
 export async function start(tabId: number, id: number, live: boolean, signal: AbortSignal) {
+  requireNetwork();
   const capture: Capture = { id, tabId, live };
-  if (!allowed) throw new HttpError(409, NOT_OPENED);
   signal.throwIfAborted();
   await attach(tabId); // as pages that aren't in front may be asleep
   signal.throwIfAborted();

@@ -137,7 +137,7 @@ unmet, the server returns 504 and `zaty wait` exits with status 124.
 | Request | Body or query |
 | --- | --- |
 | `GET /tabs` | |
-| `POST /tabs` | `url`; opens its own window and becomes the current tab |
+| `POST /tabs` | `url` and optional `capture` filter. opens a new window and selects the tab |
 | `GET`, `DELETE /tabs/ID` | |
 | `POST /tabs/ID/use` | makes it the current tab |
 | `POST /tabs/ID/navigate` | `url`, or `to`: `back`, `forward`, `reload` |
@@ -196,12 +196,22 @@ Each `?follow` request has its own filters and queue. Closing it leaves other
 followers and the saved recording alone. A slow follower gets a log line with
 the number of entries it missed when its queue exceeds roughly 50 MB.
 
-To capture the first requests of a new page, open `about:blank` with `POST /tabs`
-and use the returned tab id for both calls. Wait for a successful
-`POST /tabs/ID/network` or the HTTP 200 headers from `GET /tabs/ID/network?follow`
-before sending `POST /tabs/ID/navigate`. The headers confirm the subscription
-is ready even when no traffic has arrived. With the Rust client, await `follow`
-before navigating, then read the stream.
+To record from the first request, use `zaty open URL --capture`. This enables
+`--network` and starts a saved recording before navigating. Add `--match /api` or
+`--type document,fetch` to choose what to keep. Include `document` for the initial HTML.
+
+Over HTTP, send `POST /tabs` with the URL and a `capture` object. Use `{}` for
+the default filter. The response is the usual tab. Read the recording with
+`GET /tabs/ID/network` using the returned id.
+
+```json
+{"url":"https://example.com/","capture":{"types":["document","fetch","websocket"]}}
+```
+
+To observe an action on an existing tab, wait for the HTTP 200 headers from
+`GET /tabs/ID/network?follow` before issuing the command. The headers confirm
+the stream is ready even if no traffic has arrived. With the Rust client,
+await `follow` before performing the action.
 
 Traffic comes from Chromium's own log of it, which only starts with the browser. Zaty throws
 away what nobody asked for, and never saves any of it. What a page finds in its memory

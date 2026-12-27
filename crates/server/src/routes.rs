@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use serde_json::Value;
 use url::Url;
 use zatypota_api::*;
-use zatypota_common::{atomic, plugins};
+use zatypota_common::{atomic, plugins, validate_filter};
 
 pub struct Query(Vec<(String, String)>);
 impl Query {
@@ -35,28 +35,13 @@ impl Query {
     }
 }
 
-fn validate_filter(f: &Filter) -> anyhow::Result<()> {
-    const TYPES: &str =
-        "document, stylesheet, image, media, font, script, fetch, websocket, eventsource, other";
-    if let Some(types) = &f.types {
-        ensure!(
-            !types.is_empty(),
-            "types must be a list with at least one type"
-        );
-        for t in types {
-            ensure!(
-                t == "all" || TYPES.split(", ").any(|v| v == t),
-                "unknown type {t}; use {TYPES} or all"
-            )
-        }
-    }
-    Ok(())
-}
-
 fn validate(c: &Command) -> anyhow::Result<()> {
     use Command::*;
     match c {
         Open(o) => {
+            if let Some(filter) = &o.capture {
+                validate_filter(filter)?;
+            }
             Url::parse(&o.url).map_err(|_| anyhow::anyhow!("url must be an absolute URL"))?;
         }
         Navigate(n) => match (&n.url, n.to) {

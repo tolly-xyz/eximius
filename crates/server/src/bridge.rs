@@ -160,23 +160,25 @@ impl Bridge {
         }
         let (tx, rx) = mpsc::channel(1);
         self.pending.lock().unwrap().insert(id, tx);
+        let filter = match &req.command {
+            Command::Start(filter) | Command::Follow(filter) => Some(filter),
+            Command::Open(open) => open.capture.as_ref(),
+            _ => None,
+        };
         let mut call = Call {
             id,
             out: self.out.clone(),
             pending: self.pending.clone(),
             rx,
             done: false,
-            capture: match &req.command {
-                Command::Start(filter) | Command::Follow(filter) => {
-                    self.captures.open(
-                        id,
-                        filter.clone(),
-                        matches!(req.command, Command::Follow(_)),
-                    );
-                    Some(self.captures.clone())
-                }
-                _ => None,
-            },
+            capture: filter.map(|filter| {
+                self.captures.open(
+                    id,
+                    filter.clone(),
+                    matches!(req.command, Command::Follow(_)),
+                );
+                self.captures.clone()
+            }),
         };
         self.out.send(bytes).await.map_err(|_| Error::closed())?;
         let r = tokio::time::timeout(
@@ -192,7 +194,7 @@ impl Bridge {
         })?
         .ok_or_else(Error::closed)?;
         call.done = !r.more;
-        if r.status == 200 && matches!(req.command, Command::Start(_)) {
+        if r.status == 200 && matches!(req.command, Command::Start(_) | Command::Open(_)) {
             // A saved recording belongs to the tab until stop, replacement or detach.
             call.capture = None;
         }

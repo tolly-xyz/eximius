@@ -869,28 +869,21 @@ const recording = {
     await zaty("close-tab");
   },
 
-  async "follow acknowledges readiness before navigation without waiting for traffic"() {
-    const { id } = await ok("POST", "/tabs", { url: "about:blank" });
-    const path = `/tabs/${id}`;
-    const stream = await fetch(`http://127.0.0.1:${port}${path}/network?follow&types=websocket`, {
-      headers: { authorization: `Bearer ${token}` },
+  async "open with capture records the initial document and websocket messages"() {
+    const { id } = await ok("POST", "/tabs", {
+      url: home + "/live",
+      capture: { types: ["document", "websocket"] },
     });
-    assert.equal(stream.status, 200);
-    assert.equal(stream.headers.get("content-type"), "application/x-ndjson");
-    const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
+    const path = `/tabs/${id}`;
     try {
-      await ok("POST", path + "/navigate", { url: home + "/live" });
-      let text = "";
-      while (!text.includes('"last"')) {
-        const { done, value } = await reader.read();
-        assert.equal(done, false);
-        text += value;
-      }
-      const messages = text.trim().split("\n").filter(Boolean).map(line => JSON.parse(line).value);
+      await until("the first messages", async () => (await ok("GET", path)).title === "done");
+      const { entries } = await ok("GET", path + "/network");
+      assert.deepEqual(entries.filter(e => e.type === "document").map(e => e.url), [home + "/live"]);
+      assert.equal(entries.length, 4);
+      const socket = entries.filter(e => e.type === "websocket");
+      const messages = await Promise.all(socket.map(e => ok("GET", path + "/network?id=" + e.id)));
       assert.deepEqual(messages.map(m => m.body).sort(), ["AP8=", "from page", "last"]);
-      assert.ok(messages.every(m => m.type === "websocket"));
     } finally {
-      await reader.cancel();
       await ok("DELETE", path);
     }
   },

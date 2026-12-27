@@ -1,6 +1,6 @@
 import { cdp, detach, openDialog, unlessDialog } from "./debugger";
 import { ANSWERED, HttpError, unlessAborted, waitTimeout } from "./errors";
-import { recording, start, stopSaved } from "./traffic";
+import { recording, requireNetwork, start, stopSaved } from "./traffic";
 import { callPage } from "./page";
 import { runPlugin } from "./plugins";
 import { takeTurn, type Line } from "./runs";
@@ -83,6 +83,34 @@ async function answerDialog(tabId: number, { accept, text }: Answer) {
   await cdp(tabId, "Page.handleJavaScriptDialog", { accept, promptText: text });
 }
 
+// openTab runs the callback after checking site permissions and before navigation.
+async function openRecording(url: string, id: number, signal: AbortSignal) {
+  requireNetwork();
+  let created: number | undefined;
+  const discard = () => {
+    if (created === undefined || signal.reason === ANSWERED) return;
+    stopSaved(created);
+    void closeTab(created).catch(() => {});
+    created = undefined;
+  };
+  try {
+    const tab = await openTab(url, async tabId => {
+      created = tabId;
+      signal.throwIfAborted();
+      signal.addEventListener("abort", discard, { once: true });
+      await start(tabId, id, false, signal);
+    });
+    signal.throwIfAborted();
+    await setCurrentTab(tab.id!);
+    return await describe(tab);
+  } catch (error) {
+    discard();
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", discard);
+  }
+}
+
 /** The host owns HTTP and validation. Only the extension can check live tab state. */
 async function dispatch(
   { id, command: cmd, tab: target, timeout }: Request,
@@ -93,6 +121,7 @@ async function dispatch(
     case "tabs":
       return Promise.all((await chrome.tabs.query({})).map(describe));
     case "open":
+      if (cmd.args.capture) return openRecording(cmd.args.url, id, signal);
       return describe(await openTab(cmd.args.url, setCurrentTab));
     case "run": {
       const { plugin, name, action, args, tab, current, logs } = cmd.args;

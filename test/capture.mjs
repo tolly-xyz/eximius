@@ -83,6 +83,9 @@ globalThis.fetch = async (url) => {
     ),
   );
 };
+const session = {};
+const removed = [];
+let nextTab = 7;
 globalThis.chrome = {
   runtime: {
     getURL: (name) => name,
@@ -113,9 +116,22 @@ globalThis.chrome = {
     onDetach: { addListener: (fn) => detach.push(fn) },
     onEvent: stub,
     async attach() {},
-    async sendCommand() {},
+    async sendCommand({ tabId }, method, params) {
+      if (method !== "Page.navigate") return;
+      if (params.url.endsWith("/fail")) return { errorText: "navigation failed" };
+      // Emit the document synchronously, before navigation can return.
+      emit(42, "landing", "initial document", tabId, "main_frame");
+      emit(43, "asset", "unwanted", tabId);
+      return {};
+    },
   },
-  tabs: { get: async (id) => ({ id, url: "about:blank", status: "complete" }) },
+  windows: { create: async () => ({ tabs: [{ id: nextTab++ }] }) },
+  storage: { session: { set: async data => Object.assign(session, data), get: async () => session } },
+  tabs: {
+    onUpdated: { ...stub, removeListener() {} },
+    get: async id => ({ id, url: "https://example.test/landing", status: "complete" }),
+    remove: async id => removed.push(id),
+  },
 };
 const url = "http://127.0.0.1:" + port + "/tabs/1/network";
 const request = (params = "", method = "GET", body) =>
@@ -124,10 +140,10 @@ const request = (params = "", method = "GET", body) =>
     body: JSON.stringify(body),
     headers: { authorization: "Bearer " + token },
   });
-function emit(id, path, body, tabId = 1) {
+function emit(id, path, body, tabId = 1, type = "xmlhttprequest") {
   const url = "https://example.test/" + path;
   const method = "GET";
-  onResponse({ url, method, tabId, statusCode: 200, type: "xmlhttprequest", responseHeaders: [] });
+  onResponse({ url, method, tabId, statusCode: 200, type, responseHeaders: [] });
   event(id, 1, { url, method });
   event(id, 3, { headers: ["HTTP/1.1 200 OK"] });
   event(id, 4);
@@ -150,6 +166,24 @@ try {
     }
   });
   await listening.promise;
+  const open = (path, capture) => http("http://127.0.0.1:" + port + "/tabs", {
+    method: "POST", headers: { authorization: "Bearer " + token },
+    body: JSON.stringify({ url: "https://example.test/" + path, capture }),
+  });
+  assert.equal((await open("landing", { types: ["invalid"] })).status, 400);
+  assert.equal(nextTab, 7);
+  const opened = await (await open("landing", { types: ["document"] })).json();
+  assert.equal(opened.id, 7);
+  assert.equal(opened.current, true);
+  const rows = await (await http(url.replace("/1/", "/7/"), {
+    headers: { authorization: "Bearer " + token },
+  })).json();
+  assert.deepEqual(rows.entries.map(e => e.preview), ["initial document"]);
+  detach.forEach(fn => fn({ tabId: 7 }));
+  assert.equal((await open("fail", {})).status, 502);
+  assert.deepEqual(removed, [8]);
+  assert.equal(session.current, 7);
+
   const start = await request("", "POST", { match: "first" });
   assert.equal(start.status, 200);
   const a = await request("?follow&match=first");

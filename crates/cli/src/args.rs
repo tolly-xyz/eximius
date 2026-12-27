@@ -196,6 +196,15 @@ pub struct OpenOptions {
     pub headed: bool,
     #[arg(long)]
     pub network: bool,
+    /// Record traffic in the new tab from its first request (implies --network)
+    #[arg(long)]
+    pub capture: bool,
+    /// Only record URLs containing this string
+    #[arg(long = "match", requires = "capture")]
+    pub url_part: Option<String>,
+    /// Comma-separated traffic types for --capture
+    #[arg(long = "type", value_delimiter = ',', requires = "capture")]
+    pub types: Option<Vec<String>>,
     #[arg(long)]
     pub restart: bool,
     #[arg(long)]

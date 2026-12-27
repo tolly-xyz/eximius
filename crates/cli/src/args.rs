@@ -164,6 +164,7 @@ pub enum Browser {
     /// record fetches and live messages, list them, or print one in full; follow prints each in full as it comes
     #[command(
         override_usage = "zaty network start [URL_PART] [--type=…] | show [NUMBER] [--after=…] | stop | follow [URL_PART] [--type=…]",
+        after_help = CAPTURE_WARNING,
         subcommand
     )]
     Network(Network),
@@ -252,8 +253,12 @@ pub enum Dialog {
     Dismiss,
 }
 
+const CAPTURE_WARNING: &str = "Avoid following or recording two tabs at once. If both request the same URL at about\n\
+    the same time, zaty can show the wrong tab's response even if you follow only one.";
+
 #[derive(Subcommand)]
 pub enum Network {
+    #[command(after_help = CAPTURE_WARNING)]
     Start(Capture),
     Show {
         number: Option<u32>,
@@ -261,6 +266,7 @@ pub enum Network {
         after: Option<u64>,
     },
     Stop,
+    #[command(after_help = CAPTURE_WARNING)]
     Follow(Capture),
 }
 

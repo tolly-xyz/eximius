@@ -170,6 +170,13 @@ the way, the last one is an error like the above.
 
 ### Recording traffic
 
+> **Avoid following or recording two tabs at once if they may request the same URL.**
+> Zaty matches tab information from the extension to responses in Chromium's network
+> log. If two tabs request the same URL at about the same time and the responses
+> look alike, a stream or saved recording can silently include the other tab's
+> response body. This can happen even if you follow only one tab. If attribution
+> matters, close other tabs that might make the same requests.
+
 `network` only works in a browser that was opened for it, because that has
 [a cost](#what-pages-can-see). `zaty open --network` does that. `zaty network start` and
 `follow` do it too if the browser isn't open yet.

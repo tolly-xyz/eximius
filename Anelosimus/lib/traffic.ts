@@ -38,6 +38,7 @@ const CHECK_INTERVAL = 10_000;
 type Host = { send(message: object): void; pushUrl: string; pushing?: boolean };
 let host: Host | undefined;
 let allowed = false;
+let failure: string | undefined;
 let lastId = 0;
 const saved = new Map<number, Capture>();
 const claims = new Map<number, Claim>();
@@ -46,6 +47,7 @@ const captures = new Map<number, Set<Capture>>();
 
 /** Without a path, this browser wasn't opened to record traffic. */
 export function connected(port: chrome.runtime.Port, number: number, path: string | undefined) {
+  failure = undefined;
   allowed = path !== undefined;
   if (!allowed) return;
   const event = chrome.webRequest.onResponseStarted;
@@ -74,6 +76,7 @@ async function sync(signal?: AbortSignal): Promise<number> {
   try {
     host.send({ sync: id });
     const { line, problem } = await (signal ? unlessAborted(signal, promise) : promise);
+    if (failure) throw new HttpError(503, failure);
     if (problem) throw new HttpError(502, problem);
     return line;
   } finally {
@@ -104,6 +107,7 @@ function tellMode() {
 }
 
 export function requireNetwork() {
+  if (failure) throw new HttpError(503, failure);
   if (!allowed) throw new HttpError(409, NOT_OPENED);
 }
 
@@ -114,6 +118,7 @@ export async function start(tabId: number, id: number, live: boolean, signal: Ab
   signal.throwIfAborted();
   await attach(tabId); // as pages that aren't in front may be asleep
   signal.throwIfAborted();
+  requireNetwork();
   const some = captures.get(tabId) ?? new Set<Capture>();
   captures.set(tabId, some.add(capture));
   const cancel = () => stop(tabId, capture, signal.reason?.message, signal.reason?.status);
@@ -146,6 +151,7 @@ export async function start(tabId: number, id: number, live: boolean, signal: Ab
 }
 
 export async function recording(tabId: number, flush: boolean, signal: AbortSignal) {
+  if (failure) throw new HttpError(503, failure);
   const capture = saved.get(tabId);
   if (!capture) throw new HttpError(409, "nothing is being recorded in this tab; start that first");
   if (flush) await sync(signal);
@@ -275,7 +281,15 @@ function onResponse(details: chrome.webRequest.WebResponseCacheDetails) {
 }
 
 /** What zaty says about traffic. */
-export function receive(message: News | Synced) {
+export function receive(message: News | Synced | { failed: string }) {
+  if ("failed" in message) {
+    failure = message.failed;
+    host = undefined;
+    for (const [synced, resolve] of syncs) resolve({ synced, line: 0, problem: failure });
+    for (const tabId of [...captures.keys()]) endAll(tabId, failure);
+    claims.clear();
+    return;
+  }
   if ("synced" in message) return syncs.get(message.synced)?.(message);
   const claim = claims.get(message.of);
   if (!claim) return;

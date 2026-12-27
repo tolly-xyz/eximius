@@ -129,6 +129,10 @@ curl -H "Authorization: Bearer $ZATY_TOKEN" $ZATY_URL/tabs
 or leave both to `zaty call GET /tabs`. Bodies are JSON objects, and errors look
 like `{"error": "…", "status": 404}`. Add `?timeout=MS` to any request (default 30000).
 
+Each host allows 128 active browser requests, including open streams. If all
+slots are in use, new browser requests return 503 before reaching the extension.
+Close an idle stream or wait for a request to finish before retrying.
+
 `POST /tabs/ID/wait` uses the full request timeout. If the condition is still
 unmet, the server returns 504 and `zaty wait` exits with status 124.
 
@@ -224,6 +228,10 @@ Traffic comes from Chromium's own log of it, which only starts with the browser.
 away what nobody asked for, and never saves any of it. What a page finds in its memory
 or in its service worker's storage doesn't cross the network, so it isn't recorded. What
 a site's shared and service workers do is recorded for all of its tabs.
+
+If the host falls too far behind on tab information, it stops all captures
+and discards saved recordings to avoid matching responses with incomplete data.
+Other commands keep working. Use `zaty open --network --restart` to record again.
 
 If Chromium ever changes that log, or restarts part of itself, recording stops with an
 error, and the rest goes on working. The log needs `mkfifo`, which Linux and macOS

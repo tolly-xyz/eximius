@@ -19,10 +19,11 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
-        mpsc::{SyncSender, sync_channel},
     },
     time::{Duration, Instant},
 };
+use tokio::sync::mpsc;
+
 const LIMIT: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Default)]
@@ -153,11 +154,14 @@ enum Input {
     Order(Order),
     Event(Event, LogEvent),
     Ended,
+    Overloaded,
 }
+
+const ORDER_CAPACITY: usize = 256;
 
 pub struct Traffic {
     pub push: Push,
-    tx: SyncSender<Input>,
+    orders: Option<mpsc::Sender<Input>>,
 }
 
 impl Traffic {
@@ -175,18 +179,22 @@ impl Traffic {
             Mode::empty(),
         )?);
         fcntl_setfl(&file, OFlags::empty())?;
-        let (tx, rx) = sync_channel(32);
+        let (tx, mut rx) = mpsc::channel(32);
         let push = Push {
             path: format!("/{}", zatypota_common::random()?),
             ..Default::default()
         };
         let mut log = Log::new(out, push.clone(), captures);
         std::thread::spawn(move || {
-            for input in rx {
+            while let Some(input) = rx.blocking_recv() {
                 match input {
                     Input::Order(o) => log.order(o),
                     Input::Event(name, e) => log.event(name, &e),
                     Input::Ended => log.ended(),
+                    Input::Overloaded => {
+                        log.overloaded();
+                        return;
+                    }
                 }
                 log.wake();
             }
@@ -197,13 +205,42 @@ impl Traffic {
             if let Err(e) = read(file, &names, &events) {
                 eprintln!("NetLog ended: {e}")
             }
-            let _ = events.send(Input::Ended);
+            let _ = events.blocking_send(Input::Ended);
         });
-        Ok(Self { tx, push })
+        Ok(Self::with_inbox(push, tx))
     }
 
-    pub fn order(&self, order: Order) {
-        let _ = self.tx.send(Input::Order(order));
+    fn with_inbox(push: Push, tx: mpsc::Sender<Input>) -> Self {
+        // Only this relay waits behind NetLog events. Keep native orders in
+        // FIFO order, including the syncs that acknowledge earlier claims.
+        let (orders, mut inbox) = mpsc::channel(ORDER_CAPACITY + 1);
+        tokio::spawn(async move {
+            while let Some(input) = inbox.recv().await {
+                if tx.send(input).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            push,
+            orders: Some(orders),
+        }
+    }
+
+    pub fn order(&mut self, order: Order) {
+        let Some(tx) = &self.orders else { return };
+        // We are the sole producer. Reserve the final slot to signal overload
+        // in order, without confusing a normal native disconnect with failure.
+        // Skipping a claim could attach a later response to the wrong tab.
+        let full = tx.capacity() <= 1;
+        let input = if full {
+            Input::Overloaded
+        } else {
+            Input::Order(order)
+        };
+        if tx.try_send(input).is_err() || full {
+            self.orders = None;
+        }
     }
 }
 
@@ -237,7 +274,7 @@ fn parse_event(raw: &str, names: &HashMap<u64, Event>) -> Option<Input> {
     Some(Input::Event(*name, e))
 }
 
-fn read(file: File, path: &Path, tx: &SyncSender<Input>) -> Result<()> {
+fn read(file: File, path: &Path, tx: &mpsc::Sender<Input>) -> Result<()> {
     let mut names: HashMap<u64, Event> = fs::read(path)
         .ok()
         .and_then(|v| serde_json::from_slice(&v).ok())
@@ -258,8 +295,10 @@ fn read(file: File, path: &Path, tx: &SyncSender<Input>) -> Result<()> {
         }
         if raw.len() <= 8 * 1024 * 1024
             && let Some(event) = parse_event(raw, &names)
-            && tx.send(event).is_err()
+            && tx.blocking_send(event).is_err()
         {
+            // Never leave Chromium blocked on a full FIFO after capture fails.
+            std::io::copy(&mut reader, &mut std::io::sink())?;
             break;
         }
     }
@@ -562,6 +601,14 @@ impl Log {
                 ),
             },
         );
+    }
+
+    fn overloaded(&mut self) {
+        const REASON: &str =
+            "network capture overloaded. Run `zaty open --network --restart` to resume recording";
+        self.push.active.store(false, SeqCst);
+        self.out.captures.end_all(503, REASON);
+        send(&self.out.port, serde_json::json!({"failed": REASON}));
     }
 
     fn ended(&mut self) {
@@ -1057,6 +1104,49 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn saturated_worker_preserves_order_without_blocking_stdin() {
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Input::Ended).unwrap();
+        let mut traffic = Traffic::with_inbox(Push::default(), tx);
+        let count = ORDER_CAPACITY as u64;
+        // The worker queue is full and the relay cannot run until we yield.
+        for id in 0..count {
+            traffic.order(Order::Sync(id));
+        }
+        assert!(traffic.orders.is_some());
+        traffic.order(Order::Sync(count));
+        assert!(traffic.orders.is_none());
+        assert!(matches!(rx.recv().await, Some(Input::Ended)));
+        for expected in 0..count {
+            assert!(
+                matches!(rx.recv().await, Some(Input::Order(Order::Sync(id))) if id == expected)
+            );
+        }
+        assert!(matches!(rx.recv().await, Some(Input::Overloaded)));
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[test]
+    fn overload_notifies_the_extension_and_ends_saved_and_live_captures() {
+        let (mut log, mut rx) = fixture();
+        let store = log.out.captures.clone();
+        store.open(2, serde_json::from_value(json!({})).unwrap(), true);
+        let body = store.get(2).unwrap().stream(());
+        log.overloaded();
+        assert!(store.get(1).is_err() && store.get(2).is_err());
+        let failure = next(&mut rx);
+        assert!(failure["failed"].as_str().unwrap().contains("overloaded"));
+        let bytes = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(axum::body::to_bytes(body, 4096))
+            .unwrap();
+        let line: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(line["status"], 503);
+        assert_eq!(line["error"], failure["failed"]);
     }
 
     #[test]

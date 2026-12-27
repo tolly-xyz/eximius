@@ -111,5 +111,23 @@ assert.equal(sent.at(-1).status, 504);
 await receive({ traffic: { synced: marker(), line: 3 } });
 await flush();
 assert.equal(mode().recording, false);
+// A saturated capture worker fails pending syncs and new captures, but
+// ordinary commands still work and a fresh native host can record again.
+const overloaded = request(10, "follow");
+await flush();
+await receive({ traffic: { failed: "capture overloaded" } });
+await overloaded;
+assert.equal(sent.at(-1).status, 503);
+assert.equal(JSON.parse(sent.at(-1).body).error, "capture overloaded");
+await request(11, "start");
+assert.equal(sent.at(-1).status, 503);
+await request(12, "get_tab");
+assert.equal(sent.at(-1).status, 200);
+await receive({ listening: 42069, push: "/new" });
+const resumed = request(13, "start");
+await flush();
+await receive({ traffic: { synced: marker(), line: 5 } });
+await resumed;
+assert.equal(sent.at(-1).status, 200);
 clock.reset();
 console.log("ok    extension capture cancellation and wait deadlines");

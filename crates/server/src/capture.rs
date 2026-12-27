@@ -343,6 +343,13 @@ impl Store {
             .ok_or_else(|| Error(StatusCode::CONFLICT, "recording ended".into()))
     }
 
+    pub fn end_all(&self, status: u16, reason: &str) {
+        let ids: Vec<_> = self.0.lock().unwrap().keys().copied().collect();
+        for id in ids {
+            self.end(id, status, reason.to_owned());
+        }
+    }
+
     pub fn end(&self, id: u32, status: u16, reason: String) {
         let old = self.0.lock().unwrap().remove(&id);
         if let Some(c) = old

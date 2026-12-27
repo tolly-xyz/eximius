@@ -214,6 +214,69 @@ async function withPlugin(source, test) {
 }
 
 const tests = {
+  async "background jobs survive disconnect, follow, cancel and page loss"() {
+    const { id } = await ok("POST", "/tabs", { url: home });
+    const tab = String(id);
+    const wait = async job => JSON.parse(await zaty("jobs", "wait", job, "--timeout", "5000"));
+    const running = job => until("running", async () =>
+      (await ok("GET", "/jobs/" + job)).state === "running");
+    const submit = expression => zaty("eval", "--background", "--tab", tab, expression);
+    assert.equal(await ok("POST", "/tabs/" + tab + "/eval", { expression: "null" }), null);
+    const job = await submit("new Promise(resolve => setTimeout(resolve, 60000))");
+    await running(job);
+    const response = await fetch(`http://127.0.0.1:${port}/jobs/${job}/follow`, {
+      headers: { authorization: "Bearer " + token },
+    });
+    await response.body.cancel();
+    const events = zaty("jobs", "follow", job);
+    await zaty("eval", "--main", "--tab", tab, "1");
+    await ok("POST", "/jobs/" + job + "/cancel");
+    assert.equal(JSON.parse((await events).split("\n").at(-1)).job.state, "cancelled");
+    assert.equal((await wait(job)).state, "cancelled");
+    const value = await submit(`new Promise(resolve => {
+      document.addEventListener("done", () => resolve(null), { once: true });
+      document.title = "waiting";
+    })`);
+    await until("eval listener", async () => (await ok("GET", "/tabs/" + tab)).title === "waiting");
+    const follow = await fetch(`http://127.0.0.1:${port}/jobs/${value}/follow`, {
+      headers: { authorization: "Bearer " + token },
+    });
+    await follow.body.cancel();
+    await zaty("eval", "--tab", tab, 'document.dispatchEvent(new Event("done"))');
+    assert.equal((await wait(value)).state, "succeeded");
+    assert.equal(await zaty("jobs", "result", value), "null");
+    await withPlugin(`// @action single ${home}/job
+      // @arg key
+      zaty.actions.single = async ({ key }) => { console.log(key); return key === "private" ? null : false };
+      // @action stream
+      zaty.actions.stream = async function* () { document.title = "consumed"; yield 1 };
+      // @action hang
+      zaty.actions.hang = (_, { signal }) => new Promise(() =>
+        signal.addEventListener("abort", () => document.title = "aborted"));`, async () => {
+      const single = await zatyWith("private\n", "run", "--background", plugin, "single", "key=-");
+      const summary = await wait(single);
+      assert.equal(summary.state, "succeeded");
+      assert.doesNotMatch(await zaty("jobs"), /private/);
+      assert.ok(summary.tab_id && summary.tab_id !== id);
+      assert.equal(await ok("GET", "/jobs/" + single + "/result"), null);
+      const stream = await zaty("run", "--background", plugin, "stream", "--tab", tab);
+      assert.equal((await wait(stream)).error_status, 422);
+      await assert.rejects(zaty("jobs", "result", stream), /POST \/plugins\/e2e\/stream/);
+      assert.notEqual((await ok("GET", "/tabs/" + tab)).title, "consumed");
+      const hang = await zaty("run", "--background", plugin, "hang", "--tab", tab);
+      await running(hang);
+      await zaty("jobs", "cancel", hang);
+      await until("plugin abort", async () => (await ok("GET", "/tabs/" + tab)).title === "aborted");
+    });
+    for (const close of [false, true]) {
+      const lost = await submit("new Promise(resolve => setTimeout(resolve, 60000))");
+      await running(lost);
+      if (close) await ok("DELETE", "/tabs/" + tab);
+      else await ok("POST", "/tabs/" + tab + "/navigate", { url: home + "/changed" });
+      assert.equal((await wait(lost)).error_status, 409);
+    }
+  },
+
   async "only authorized local clients get an answer"() {
     const host = `Host: 127.0.0.1:${port}`;
     const auth = `Authorization: Bearer ${token}`;

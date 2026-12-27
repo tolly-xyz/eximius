@@ -1,5 +1,6 @@
 mod bridge;
 mod capture;
+mod jobs;
 mod response;
 mod routes;
 mod traffic;
@@ -21,6 +22,7 @@ struct App {
     launch: Launch,
     token: String,
     bridge: bridge::Bridge,
+    jobs: jobs::JobStore,
     push: Option<traffic::Push>,
 }
 
@@ -75,7 +77,7 @@ fn authorized(req: &Request<Incoming>, token: &str) -> io::Result<bool> {
         }))
 }
 
-async fn handle(app: &App, req: Request<Incoming>) -> Result<Response> {
+async fn handle(app: &Arc<App>, req: Request<Incoming>) -> Result<Response> {
     let (parts, body) = req.into_parts();
     let method = parts.method.as_str();
     let path = parts.uri.path();
@@ -102,7 +104,10 @@ async fn handle(app: &App, req: Request<Incoming>) -> Result<Response> {
             "request body is over 900 KiB".into(),
         )
     })?;
-    let request = routes::parse(app, method, path, query, &body, timeout)?;
+    if path == "/jobs" || path.starts_with("/jobs/") {
+        return jobs::handle(app, method, path, &body, timeout);
+    }
+    let request = routes::parse(app, method, path, query, &body, timeout.unwrap_or(30000))?;
     let start = std::time::Instant::now();
     let res = response::respond(&app.bridge, request).await?;
     eprintln!(
@@ -159,6 +164,7 @@ async fn host(dir: Option<PathBuf>) -> anyhow::Result<()> {
         launch,
         token,
         bridge,
+        jobs: jobs::JobStore::default(),
         push,
     });
     loop {

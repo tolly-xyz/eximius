@@ -102,6 +102,15 @@ impl Client {
             self.request("POST", &path, Some(args.to_string())).await?,
         ))
     }
+    /// Drop the subscription at any time without cancelling the job.
+    pub async fn follow_job(
+        &self,
+        id: &str,
+    ) -> Result<impl Stream<Item = Result<Value, StreamError>> + use<>, StreamError> {
+        let path = format!("/jobs/{}/follow", progenitor_client::encode_path(id));
+        Ok(records(self.request("GET", &path, None).await?))
+    }
+
     /// Resolves once capture is active, before the first network event.
     /// Await this before navigating or performing the action to observe.
     /// Drop the returned stream to end only this subscription.

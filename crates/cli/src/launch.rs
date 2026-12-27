@@ -28,7 +28,7 @@ pub fn client(p: &Profile) -> Result<Client> {
 
 pub async fn status(p: &Profile) -> Option<Status> {
     let c = client(p).ok()?;
-    let s = timeout(Duration::from_secs(1), c.status(None))
+    let s = timeout(Duration::from_secs(1), c.status())
         .await
         .ok()?
         .ok()?

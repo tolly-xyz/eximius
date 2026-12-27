@@ -81,6 +81,25 @@ Configuration is optional, in `~/.config/zatypota/profiles/NAME.json`:
 Everything else is in `~/.local/share/zatypota/profiles/NAME`, including the log,
 which `zaty logs` prints. It has the path of each request, but not the content.
 
+### Google Chrome
+
+Chromium is used by default. Branded Google Chrome (which ignores
+`--load-extension`) also works when selected explicitly with `--browser` or
+`browser.executable`:
+
+```sh
+zaty open chrome-work --browser /usr/bin/google-chrome-stable
+```
+
+On Linux, `zaty open` registers the unpacked extension directly in the
+dedicated profile's `Preferences` file (enabling Developer mode for that
+profile) and launches Chrome without `--load-extension` or remote-debugging
+flags. Use a dedicated profile directory; `zaty` refuses to modify an existing
+personal Chrome profile or switch an existing profile between Chromium and
+Chrome. On macOS, where Chrome verifies `Secure Preferences` signatures on
+load, load the printed extension directory once from `chrome://extensions` with
+Developer mode enabled.
+
 ## Plugins
 
 A plugin is a JavaScript file in `~/.config/zatypota/plugins` that turns a site's

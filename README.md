@@ -49,8 +49,9 @@ install -Dm755 -t ~/.local/bin target/release/zaty target/release/zaty-server
 Keep `zaty` and `zaty-server` together so the CLI can find the native host.
 Make sure `~/.local/bin` is on your `PATH`.
 
-Google Chrome doesn't work, because it no longer lets a program load an extension
-when it starts. If `zaty` can't find Chromium, pass `--browser PATH`.
+If `zaty` can't find Chromium, pass `--browser PATH`. Branded Google Chrome also
+works on Linux on dedicated profiles (`zaty open --browser /usr/bin/google-chrome-stable`);
+see [the reference](docs/reference.md#google-chrome) for details.
 
 ## Usage
 

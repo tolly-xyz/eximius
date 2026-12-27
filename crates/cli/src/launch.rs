@@ -22,6 +22,226 @@ const EXT: &[u8] = include_bytes!("../../../.output/extension.tar");
 const HOST: &str = "xyz.tolly.zatypota";
 const POLL: Duration = Duration::from_millis(50);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Product {
+    Chromium,
+    Chrome,
+}
+
+impl Product {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Chromium => "chromium",
+            Self::Chrome => "chrome",
+        }
+    }
+}
+
+struct BrowserInfo {
+    product: Product,
+    major: String,
+}
+
+struct PreparedExtension {
+    dir: PathBuf,
+    id: String,
+}
+
+fn parse_browser_version(output: &str) -> Result<BrowserInfo> {
+    let trimmed = output.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    // Chrome for Testing still supports --load-extension; match it before Google Chrome.
+    let product =
+        if lower.starts_with("google chrome") && !lower.starts_with("google chrome for testing") {
+            Product::Chrome
+        } else {
+            Product::Chromium
+        };
+    let major = trimmed
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|s| !s.is_empty())
+        .context("invalid browser version")?
+        .to_string();
+    Ok(BrowserInfo { product, major })
+}
+
+fn browser_info(executable: &str) -> Result<BrowserInfo> {
+    let output = Command::new(executable)
+        .arg("--version")
+        .output()
+        .context("couldn't run browser")?;
+    ensure!(
+        output.status.success(),
+        "couldn't query browser version ({executable})"
+    );
+    parse_browser_version(&String::from_utf8(output.stdout)?)
+}
+
+fn profile_dir(flags: &[String]) -> Result<&str> {
+    let mut dir = "Default";
+    let mut iter = flags.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(val) = arg.strip_prefix("--profile-directory=") {
+            dir = val;
+        } else if arg == "--profile-directory" {
+            dir = iter
+                .next()
+                .context("--profile-directory needs a value")?
+                .as_str();
+        }
+    }
+    ensure!(
+        !dir.is_empty() && dir != "." && dir != ".." && !dir.contains('/') && !dir.contains('\\'),
+        "invalid --profile-directory value {dir}"
+    );
+    Ok(dir)
+}
+
+fn extension_key_and_id(p: &Profile) -> Result<(Vec<u8>, String)> {
+    let key = Sha256::digest(secret(&p.dir.join("extension-secret"))?);
+    let id: String = Sha256::digest(key)[..16]
+        .iter()
+        .flat_map(|b| [b >> 4, b & 15])
+        .map(|v| (b'a' + v) as char)
+        .collect();
+    Ok((key.to_vec(), id))
+}
+
+fn verify_profile_ownership(
+    p: &Profile,
+    user_data_dir: &Path,
+    profile_name: &str,
+    ext_id: &str,
+    product: Product,
+) -> Result<()> {
+    let product_file = user_data_dir.join(".zaty-browser");
+    if product_file.try_exists()? {
+        let prev = fs::read_to_string(&product_file)?;
+        ensure!(
+            prev.trim() == product.tag(),
+            "{} was created for {}; use a separate profile for {}",
+            user_data_dir.display(),
+            prev.trim(),
+            product.tag()
+        );
+    }
+    if product == Product::Chrome {
+        let managed = p.dir.join("browser").canonicalize().ok().as_deref() == Some(user_data_dir);
+        if !managed && !product_file.try_exists()? {
+            let prefs_path = user_data_dir.join(profile_name).join("Preferences");
+            let already_enrolled = fs::read(&prefs_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| {
+                    v.get("extensions")?
+                        .get("settings")?
+                        .get(ext_id)
+                        .map(|_| true)
+                })
+                .unwrap_or(false);
+            let has_other_entries = fs::read_dir(user_data_dir)?.any(|entry| {
+                entry.ok().is_some_and(|e| {
+                    let name = e.file_name();
+                    name != "NativeMessagingHosts" && name != ".zaty-browser"
+                })
+            });
+            ensure!(
+                !has_other_entries || already_enrolled,
+                "refusing to modify an existing Chrome profile at {}; use a dedicated --user-data-dir or load the extension manually in chrome://extensions",
+                user_data_dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn claim_profile_ownership(
+    p: &Profile,
+    user_data_dir: &Path,
+    profile_name: &str,
+    ext_id: &str,
+    product: Product,
+) -> Result<()> {
+    verify_profile_ownership(p, user_data_dir, profile_name, ext_id, product)?;
+    atomic(
+        &user_data_dir.join(".zaty-browser"),
+        format!("{}\n", product.tag()),
+    )?;
+    Ok(())
+}
+
+fn register_chrome_extension(
+    user_data_dir: &Path,
+    profile_name: &str,
+    ext_id: &str,
+    ext_dir: &Path,
+) -> Result<()> {
+    let prefs_dir = user_data_dir.join(profile_name);
+    fs::create_dir_all(&prefs_dir)?;
+    let prefs_path = prefs_dir.join("Preferences");
+    let mut prefs = if prefs_path.try_exists()? {
+        let value: Value = serde_json::from_slice(&fs::read(&prefs_path)?)
+            .with_context(|| format!("invalid Chrome preferences at {}", prefs_path.display()))?;
+        ensure!(
+            value.is_object(),
+            "expected JSON object in {}",
+            prefs_path.display()
+        );
+        value
+    } else {
+        json!({})
+    };
+    let ext_path = ext_dir.to_string_lossy();
+    let already_ready = prefs
+        .pointer("/extensions/ui/developer_mode")
+        .and_then(Value::as_bool)
+        == Some(true)
+        && prefs
+            .get("extensions")
+            .and_then(|e| e.get("settings"))
+            .and_then(|s| s.get(ext_id))
+            .is_some_and(|entry| {
+                entry.get("location").and_then(Value::as_u64) == Some(4)
+                    && entry.get("path").and_then(Value::as_str) == Some(ext_path.as_ref())
+                    && entry.get("newAllowFileAccess").and_then(Value::as_bool) == Some(true)
+                    && entry
+                        .get("disable_reasons")
+                        .and_then(Value::as_array)
+                        .is_none_or(Vec::is_empty)
+            });
+    if already_ready {
+        return Ok(());
+    }
+    let root = prefs.as_object_mut().unwrap();
+    let extensions = root
+        .entry("extensions")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("extensions in Chrome Preferences must be an object")?;
+    let ui = extensions
+        .entry("ui")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("extensions.ui in Chrome Preferences must be an object")?;
+    ui.insert("developer_mode".into(), json!(true));
+    let settings = extensions
+        .entry("settings")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("extensions.settings in Chrome Preferences must be an object")?;
+    let entry = settings
+        .entry(ext_id.to_string())
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("extension entry in Chrome Preferences must be an object")?;
+    entry.insert("location".into(), json!(4));
+    entry.insert("newAllowFileAccess".into(), json!(true));
+    entry.insert("path".into(), json!(ext_path.as_ref()));
+    entry.remove("disable_reasons");
+    atomic(&prefs_path, serde_json::to_vec(&prefs)?)?;
+    Ok(())
+}
+
 pub fn client(p: &Profile) -> Result<Client> {
     Ok(Client::local(p.launch()?.port, &p.token()?)?)
 }
@@ -75,13 +295,8 @@ fn browser() -> Option<String> {
     Path::new(mac).is_file().then(|| mac.into())
 }
 
-fn unpack(p: &Profile, l: &Launch) -> Result<PathBuf> {
+fn unpack(p: &Profile, l: &Launch) -> Result<PreparedExtension> {
     let ext = p.dir.join("extension");
-    if ext.try_exists()? {
-        fs::remove_dir_all(&ext)?;
-    }
-    fs::create_dir_all(ext.join("plugins"))?;
-    tar::Archive::new(EXT).unpack(&ext)?;
     let build = p.dir.join("extension-build.json");
     let last: Value = if build.try_exists()? {
         serde_json::from_slice(&fs::read(&build)?)?
@@ -94,37 +309,68 @@ fn unpack(p: &Profile, l: &Launch) -> Result<PathBuf> {
         hash.update(b"network")
     }
     let digest = format!("{:x}", hash.finalize());
-    let n = last["number"].as_u64().unwrap_or(0) + u64::from(last["sha256"] != digest);
-    atomic(
-        &build,
-        serde_json::to_vec(&json!({"number":n,"sha256":digest}))?,
-    )?;
+    let unchanged = last["sha256"] == digest;
+    let n = last["number"].as_u64().unwrap_or(0) + u64::from(!unchanged);
     let worker = format!("background-{n}.js");
-    fs::rename(ext.join("background.js"), ext.join(&worker))?;
-    let key = Sha256::digest(secret(&p.dir.join("extension-secret"))?);
-    let id: String = Sha256::digest(key)[..16]
-        .iter()
-        .flat_map(|b| [b >> 4, b & 15])
-        .map(|v| (b'a' + v) as char)
-        .collect();
-    let manifest = ext.join("manifest.json");
-    let mut m: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
-    m["background"]["service_worker"] = json!(worker);
-    m["version"] = json!(format!("1.{n}"));
-    m["key"] = json!(BASE64_STANDARD.encode(key));
-    if l.network {
-        m["permissions"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!("webRequest"));
+    let (key, id) = extension_key_and_id(p)?;
+    let needs_unpack =
+        !unchanged || !ext.join(&worker).is_file() || !ext.join("manifest.json").is_file();
+    if needs_unpack {
+        let staging = p.dir.join("extension.staging");
+        if staging.try_exists()? {
+            fs::remove_dir_all(&staging)?;
+        }
+        fs::create_dir_all(staging.join("plugins"))?;
+        tar::Archive::new(EXT).unpack(&staging)?;
+        fs::rename(staging.join("background.js"), staging.join(&worker))?;
+        let manifest = staging.join("manifest.json");
+        let mut m: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        m["background"]["service_worker"] = json!(worker);
+        m["version"] = json!(format!("1.{n}"));
+        m["key"] = json!(BASE64_STANDARD.encode(key));
+        if l.network {
+            m["permissions"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("webRequest"));
+        }
+        atomic(&manifest, serde_json::to_vec(&m)?)?;
+        atomic(
+            &staging.join("settings.json"),
+            serde_json::to_vec(&Extension {
+                sites: l.sites.clone(),
+            })?,
+        )?;
+        let backup = p.dir.join("extension.old");
+        if backup.try_exists()? {
+            fs::remove_dir_all(&backup)?;
+        }
+        let had_old = ext.try_exists()?;
+        if had_old {
+            fs::rename(&ext, &backup)?;
+        }
+        if let Err(err) = fs::rename(&staging, &ext) {
+            if had_old {
+                let _ = fs::rename(&backup, &ext);
+            }
+            return Err(err.into());
+        }
+        if had_old {
+            let _ = fs::remove_dir_all(&backup);
+        }
+        atomic(
+            &build,
+            serde_json::to_vec(&json!({"number":n,"sha256":digest}))?,
+        )?;
+    } else {
+        fs::create_dir_all(ext.join("plugins"))?;
+        atomic(
+            &ext.join("settings.json"),
+            serde_json::to_vec(&Extension {
+                sites: l.sites.clone(),
+            })?,
+        )?;
     }
-    atomic(&manifest, serde_json::to_vec(&m)?)?;
-    atomic(
-        &ext.join("settings.json"),
-        serde_json::to_vec(&Extension {
-            sites: l.sites.clone(),
-        })?,
-    )?;
     let hosts = l.user_data_dir.join("NativeMessagingHosts");
     fs::create_dir_all(&hosts)?;
     let server = env::current_exe()?
@@ -137,7 +383,10 @@ fn unpack(p: &Profile, l: &Launch) -> Result<PathBuf> {
             &json!({"name":HOST,"description":"Drives this browser over HTTP","path":server,"type":"stdio","allowed_origins":[format!("chrome-extension://{id}/")]}),
         )?,
     )?;
-    Ok(ext)
+    Ok(PreparedExtension {
+        dir: ext.canonicalize()?,
+        id,
+    })
 }
 
 pub fn profiles() -> Result<BTreeSet<String>> {
@@ -217,22 +466,27 @@ async fn start(p: &Profile, l: &Launch, restore: bool) -> Result<()> {
         "port {} is already in use",
         l.port
     );
+    let info = browser_info(&l.browser)?;
+    let prof_dir = profile_dir(&l.flags)?;
+    let (_, ext_id) = extension_key_and_id(p)?;
+    verify_profile_ownership(p, &l.user_data_dir, prof_dir, &ext_id, info.product)?;
     let ext = unpack(p, l)?;
+    claim_profile_ownership(p, &l.user_data_dir, prof_dir, &ext.id, info.product)?;
+    if info.product == Product::Chrome && cfg!(target_os = "linux") {
+        register_chrome_extension(&l.user_data_dir, prof_dir, &ext.id, &ext.dir)?;
+    }
     let mut cmd = Command::new(&l.browser);
-    cmd.arg(format!("--user-data-dir={}", l.user_data_dir.display()))
-        .arg(format!("--load-extension={}", ext.display()))
-        .args([
-            "--silent-debugger-extension-api",
-            "--no-first-run",
-            "--no-default-browser-check",
-        ]);
+    cmd.arg(format!("--user-data-dir={}", l.user_data_dir.display()));
+    if info.product != Product::Chrome {
+        cmd.arg(format!("--load-extension={}", ext.dir.display()));
+    }
+    cmd.args([
+        "--silent-debugger-extension-api",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]);
     if l.headless {
-        let version =
-            String::from_utf8(Command::new(&l.browser).arg("--version").output()?.stdout)?;
-        let major = version
-            .split(|c: char| !c.is_ascii_digit())
-            .find(|s| !s.is_empty())
-            .context("invalid browser version")?;
+        let major = &info.major;
         let platform = if cfg!(target_os = "macos") {
             "Macintosh; Intel Mac OS X 10_15_7"
         } else {
@@ -297,6 +551,14 @@ async fn start(p: &Profile, l: &Launch, restore: bool) -> Result<()> {
     }
     let _ = child.kill();
     let _ = child.wait();
+    if info.product == Product::Chrome {
+        bail!(
+            "the extension didn't connect; open chrome://extensions in {}, enable Developer mode, and load {} (or see `zaty logs {}`)",
+            l.browser,
+            ext.dir.display(),
+            p.name
+        );
+    }
     bail!("the extension didn't connect; see `zaty logs {}`", p.name)
 }
 
@@ -411,10 +673,10 @@ pub async fn open(p: &Profile, opts: Option<&OpenOptions>, tab: &mut String) -> 
         .with_file_name("zaty-server")
         .canonicalize()
         .context("install zaty-server next to zaty")?;
-    Command::new(&l.browser)
-        .arg("--version")
-        .output()
-        .context("couldn't run browser")?;
+    let info = browser_info(&l.browser)?;
+    let prof_dir = profile_dir(&l.flags)?;
+    let (_, ext_id) = extension_key_and_id(p)?;
+    verify_profile_ownership(p, &l.user_data_dir, prof_dir, &ext_id, info.product)?;
     let before = client(p)?.tabs(None).await?.into_inner();
     let used = before
         .iter()
@@ -472,4 +734,142 @@ pub async fn open(p: &Profile, opts: Option<&OpenOptions>, tab: &mut String) -> 
         eprintln!("restarted {name}; its tabs have new numbers");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_browser_versions() {
+        let chrome = parse_browser_version("Google Chrome 159.0.8154.112\n").unwrap();
+        assert_eq!(chrome.product, Product::Chrome);
+        assert_eq!(chrome.major, "159");
+
+        let cft = parse_browser_version("Google Chrome for Testing 140.0.0.0\n").unwrap();
+        assert_eq!(cft.product, Product::Chromium);
+        assert_eq!(cft.major, "140");
+
+        let chromium = parse_browser_version("Chromium 159.0.8154.107\n").unwrap();
+        assert_eq!(chromium.product, Product::Chromium);
+        assert_eq!(chromium.major, "159");
+
+        assert!(parse_browser_version("unknown browser").is_err());
+    }
+
+    #[test]
+    fn parses_profile_directory_flag() {
+        assert_eq!(profile_dir(&[]).unwrap(), "Default");
+        assert_eq!(
+            profile_dir(&["--profile-directory=Profile 1".into()]).unwrap(),
+            "Profile 1"
+        );
+        assert_eq!(
+            profile_dir(&["--profile-directory".into(), "Work".into()]).unwrap(),
+            "Work"
+        );
+        for bad in ["", ".", "..", "a/b", "a\\b"] {
+            assert!(
+                profile_dir(&[format!("--profile-directory={bad}")]).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            let dir = env::temp_dir().join(format!("zaty-launch-test-{}", random().unwrap()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn registers_chrome_extension_and_preserves_other_preferences() {
+        let root = TempDir::new();
+        let ext_dir = root.path().join("ext");
+        fs::create_dir_all(&ext_dir).unwrap();
+        let prefs_path = root.path().join("Default/Preferences");
+
+        // Fresh empty profile directory.
+        register_chrome_extension(root.path(), "Default", "aaaa", &ext_dir).unwrap();
+        let written: Value = serde_json::from_slice(&fs::read(&prefs_path).unwrap()).unwrap();
+        assert_eq!(written["extensions"]["ui"]["developer_mode"], json!(true));
+        assert_eq!(
+            written["extensions"]["settings"]["aaaa"]["location"],
+            json!(4)
+        );
+        assert_eq!(
+            written["extensions"]["settings"]["aaaa"]["newAllowFileAccess"],
+            json!(true)
+        );
+        assert_eq!(
+            written["extensions"]["settings"]["aaaa"]["path"],
+            json!(ext_dir.to_string_lossy())
+        );
+
+        // Existing profile with unrelated keys and another extension.
+        atomic(
+            &prefs_path,
+            serde_json::to_vec(&json!({
+                "browser": {"check_default_browser": false},
+                "extensions": {
+                    "settings": {
+                        "other": {"location": 1, "path": "/elsewhere"}
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        register_chrome_extension(root.path(), "Default", "bbbb", &ext_dir).unwrap();
+        let merged: Value = serde_json::from_slice(&fs::read(&prefs_path).unwrap()).unwrap();
+        assert_eq!(merged["browser"]["check_default_browser"], json!(false));
+        assert_eq!(
+            merged["extensions"]["settings"]["other"]["location"],
+            json!(1)
+        );
+        assert_eq!(merged["extensions"]["ui"]["developer_mode"], json!(true));
+        assert_eq!(
+            merged["extensions"]["settings"]["bbbb"]["location"],
+            json!(4)
+        );
+    }
+
+    #[test]
+    fn rejects_foreign_chrome_profile_and_browser_switch() {
+        let root = TempDir::new();
+        let p = Profile {
+            name: "test".into(),
+            dir: root.path().join("profile"),
+            config: root.path().join("test.json"),
+            plugins: root.path().join("plugins"),
+        };
+        fs::create_dir_all(&p.dir).unwrap();
+
+        // Non-empty custom Chrome profile without zaty marker must be rejected.
+        let personal = root.path().join("personal");
+        fs::create_dir_all(personal.join("Default")).unwrap();
+        fs::write(personal.join("Default/Preferences"), "{}").unwrap();
+        assert!(
+            claim_profile_ownership(&p, &personal, "Default", "aaaa", Product::Chrome).is_err()
+        );
+
+        // Empty custom Chrome profile is enrolled and bound to chrome.
+        let dedicated = root.path().join("dedicated");
+        fs::create_dir_all(&dedicated).unwrap();
+        claim_profile_ownership(&p, &dedicated, "Default", "aaaa", Product::Chrome).unwrap();
+        assert!(
+            claim_profile_ownership(&p, &dedicated, "Default", "aaaa", Product::Chromium).is_err()
+        );
+    }
 }

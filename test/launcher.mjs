@@ -184,10 +184,18 @@ async function test() {
   listener.close();
   await once(listener,"close");
   assert.match((await run("list")).stdout, /^default +not running$/m);
-  writeFileSync(join(configs,"fixture.json"),JSON.stringify({
-    browser:{executable,headless:true,flags:["--from-profile"]},
-    server:{port},extension:{sites:["example.test"]},
-  }));
+  writeFileSync(join(configs,"fixture.toml"),`
+[browser]
+executable = ${JSON.stringify(executable)}
+headless = true
+flags = ["--from-profile"]
+
+[server]
+port = ${port}
+
+[extension]
+sites = ["example.test"]
+`);
   const dir = join(env.XDG_DATA_HOME,"zatypota/profiles/fixture");
   const manifest = () => read(join(dir,"extension/manifest.json"));
   try {

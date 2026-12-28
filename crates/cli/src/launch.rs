@@ -426,7 +426,7 @@ pub fn profiles() -> Result<BTreeSet<String>> {
         for entry in fs::read_dir(dir)? {
             let raw = entry?.file_name();
             let s = raw.to_string_lossy();
-            let name = s.strip_suffix(".json").unwrap_or(&s);
+            let name = s.strip_suffix(".toml").unwrap_or(&s);
             if plugins::valid(name) {
                 names.insert(name.into());
             }
@@ -982,7 +982,7 @@ mod tests {
         let p = Profile {
             name: "test".into(),
             dir: root.path().join("profile"),
-            config: root.path().join("test.json"),
+            config: root.path().join("test.toml"),
             plugins: root.path().join("plugins"),
         };
         fs::create_dir_all(&p.dir).unwrap();

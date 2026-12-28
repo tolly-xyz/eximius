@@ -58,9 +58,15 @@ async function test() {
   const executable = join(dir,"chromium");
   for (const path of [profiles,plugins,uploads]) mkdirSync(path,{recursive:true});
   writeFileSync(executable, '#!/bin/sh\nexec "$TEST_NODE" "$TEST_SCRIPT" --peer "$@"\n',{mode:0o700});
-  writeFileSync(join(profiles,"mock.json"),JSON.stringify({
-    browser:{executable,headless:true,flags:["--from-profile"]},extension:{sites:["example.test"]},
-  }));
+  writeFileSync(join(profiles,"mock.toml"),`
+[browser]
+executable = ${JSON.stringify(executable)}
+headless = true
+flags = ["--from-profile"]
+
+[extension]
+sites = ["example.test"]
+`);
   writeFileSync(join(plugins,"demo.js"),"// @action go\n// @arg key\n// @action stream\n// @arg key\n");
   writeFileSync(join(uploads,"inside"),"safe");
   symlinkSync(executable,join(uploads,"link"));

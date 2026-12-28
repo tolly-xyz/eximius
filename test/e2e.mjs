@@ -38,12 +38,14 @@ const env = {
 };
 const config = join(dir, "config/zatypota");
 const data = join(dir, "data/zatypota/profiles");
-const profile = (name, { port, headless: h = headless, browser = process.env.BROWSER, sites } = {}) =>
-  writeFileSync(join(config, `profiles/${name}.json`), JSON.stringify({
-    browser: { executable: browser, flags: process.env.BROWSER_FLAGS?.split(" "), headless: h },
-    ...(port !== undefined && { server: { port } }),
-    ...(sites !== undefined && { extension: { sites } }),
-  }));
+const profile = (name, { port, headless: h = headless, browser = process.env.BROWSER, sites } = {}) => {
+  const lines = ["[browser]", `headless = ${h}`];
+  if (browser) lines.push(`executable = ${JSON.stringify(browser)}`);
+  if (process.env.BROWSER_FLAGS) lines.push(`flags = ${JSON.stringify(process.env.BROWSER_FLAGS.split(" "))}`);
+  if (port !== undefined) lines.push("", "[server]", `port = ${port}`);
+  if (sites !== undefined) lines.push("", "[extension]", `sites = ${JSON.stringify(sites)}`);
+  writeFileSync(join(config, `profiles/${name}.toml`), lines.join("\n") + "\n");
+};
 mkdirSync(join(config, "profiles"), { recursive: true });
 mkdirSync(join(config, "plugins"));
 profile("main", { port });

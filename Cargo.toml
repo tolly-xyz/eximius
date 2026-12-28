@@ -18,6 +18,7 @@ reqwest = {version="0.13",default-features=false,features=["json","query","strea
 tokio = {version="1.55",features=["macros","net","rt","sync","time"]}
 serde = {version="1",features=["derive"]}
 serde_json = {version="1",features=["raw_value","preserve_order"]}
+toml = {version="0.8",default-features=false,features=["parse"]}
 ts-rs = {version="12",features=["serde-json-impl"]}
 schemars = "0.8"
 thiserror = "2"

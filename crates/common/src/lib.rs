@@ -117,7 +117,7 @@ impl Profile {
             dir: root("XDG_DATA_HOME", ".local/share")?
                 .join("profiles")
                 .join(name),
-            config: config.join("profiles").join(format!("{name}.json")),
+            config: config.join("profiles").join(format!("{name}.toml")),
             plugins: config.join("plugins"),
         })
     }
@@ -126,7 +126,7 @@ impl Profile {
         if !self.config.try_exists()? {
             return Ok(Config::default());
         }
-        serde_json::from_slice(&fs::read(&self.config)?)
+        toml::from_str(&fs::read_to_string(&self.config)?)
             .with_context(|| format!("invalid config {}", self.config.display()))
     }
 
@@ -143,15 +143,26 @@ impl Profile {
 
 #[test]
 fn profile_formats() {
-    let config: Config = serde_json::from_slice(
-        br#"{"browser":{"executable":"chrome","flags":["--test"]},"server":{"port":4312},"extension":{"sites":["localhost"]}}"#,
+    let config: Config = toml::from_str(
+        r#"
+# profile config
+[browser]
+executable = "chrome"
+flags = ["--test"]
+
+[server]
+port = 4312
+
+[extension]
+sites = ["localhost"]
+"#,
     )
     .unwrap();
     assert_eq!(config.browser.executable.as_deref(), Some("chrome"));
     assert_eq!(config.browser.flags, ["--test"]);
     assert_eq!(config.server.port, Some(4312));
     assert_eq!(config.extension.sites, ["localhost"]);
-    assert!(serde_json::from_slice::<Config>(br#"{"port":3}"#).is_err());
-    assert!(serde_json::from_slice::<Config>(br#"{"browser":"chrome"}"#).is_err());
-    assert!(serde_json::from_slice::<Config>(br#"{"extension":{"site":[]}}"#).is_err());
+    assert!(toml::from_str::<Config>("port = 3").is_err());
+    assert!(toml::from_str::<Config>(r#"browser = "chrome""#).is_err());
+    assert!(toml::from_str::<Config>("[extension]\nsite = []").is_err());
 }

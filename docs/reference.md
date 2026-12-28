@@ -111,15 +111,20 @@ Each profile has its own browser data, port and token, so several can run at onc
 Name one with `zaty open work`, then `-p work` or `ZATY_PROFILE=work`. Without a
 name, it's `default`, on port 42069.
 
-Configuration is optional, in `~/.config/zatypota/profiles/NAME.json`:
+Configuration is optional, in `~/.config/zatypota/profiles/NAME.toml`:
 
-```json
-{
-  "browser": { "headless": true },
-  "server": { "port": 42070 },
-  "extension": { "sites": ["example.com"] },
-  "network": false
-}
+```toml
+# Always open with traffic recording enabled
+network = false
+
+[browser]
+headless = true
+
+[server]
+port = 42070
+
+[extension]
+sites = ["example.com"]
 ```
 
 | Setting | Description |

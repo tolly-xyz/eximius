@@ -291,12 +291,15 @@ async fn close_locked(p: &Profile) -> Result<()> {
         .await
         .with_context(|| format!("{} isn't running", p.name))?;
     let l = p.launch()?;
-    rustix::process::kill_process(
-        rustix::process::Pid::from_raw(s.browser_pid).context("bad browser pid")?,
-        rustix::process::Signal::TERM,
-    )?;
+    let pid = rustix::process::Pid::from_raw(s.browser_pid).context("bad browser pid")?;
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM)?;
     for _ in 0..200 {
-        if !browser_running(&l.user_data_dir)
+        let exited = matches!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH)
+        );
+        if exited
+            && !browser_running(&l.user_data_dir)
             && std::net::TcpStream::connect(("127.0.0.1", l.port)).is_err()
         {
             return Ok(());

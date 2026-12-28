@@ -47,7 +47,6 @@ jobs:
           HEADLESS=1 npm run test:e2e
       - name: Test Google Chrome with the native host
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq --only-upgrade google-chrome-stable || true
           export BROWSER="$(command -v google-chrome-stable || command -v google-chrome)"
           test -x "$BROWSER"
           "$BROWSER" --version

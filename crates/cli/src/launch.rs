@@ -1,4 +1,4 @@
-use crate::args::OpenOptions;
+use crate::args::{LaunchOptions, OpenOptions};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde_json::{Value, json};
@@ -627,8 +627,7 @@ impl ResolvedOpen {
         }
         self
     }
-    fn with_args(mut self, opts: &OpenOptions) -> Self {
-        let a = &opts.launch;
+    fn with_launch(mut self, a: &LaunchOptions) -> Self {
         self.browser = a.browser.clone().or(self.browser);
         self.user_data_dir = a.user_data_dir.clone().or(self.user_data_dir);
         self.port = a.port.or(self.port);
@@ -638,14 +637,17 @@ impl ResolvedOpen {
         self.flags.extend_from_slice(&a.flags);
         self
     }
+    fn with_args(self, opts: &OpenOptions) -> Self {
+        self.with_launch(&opts.launch)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum OpenPolicy {
+pub enum OpenPolicy<'a> {
     Explicit,
     AutoCli,
     McpAuto,
-    McpExplicit,
+    McpExplicit(&'a LaunchOptions),
 }
 pub enum OpenOutcome {
     Opened,
@@ -668,7 +670,7 @@ fn missing_display(headless: bool) -> bool {
 pub async fn open(
     p: &Profile,
     opts: &OpenOptions,
-    policy: OpenPolicy,
+    policy: OpenPolicy<'_>,
     tab: &mut String,
     confirm: Option<&mut (dyn FnMut(usize) -> Result<bool> + Send)>,
 ) -> Result<OpenOutcome> {
@@ -694,26 +696,32 @@ pub async fn open(
     {
         return Ok(OpenOutcome::AlreadyRunning);
     }
-    if policy == OpenPolicy::McpExplicit && upgrade && !opts.restart {
+    if matches!(policy, OpenPolicy::McpExplicit(_)) && upgrade && !opts.restart {
         bail!(
             "{name} is running without network recording. Check with the user if tabs are open, then pass restart: true with network: true"
         );
     }
     let restart = running.is_some() && (opts.restart || upgrade);
     let prev = restart.then(|| p.launch()).transpose()?;
-    let mut base = ResolvedOpen::default()
+    let base = ResolvedOpen::default()
         .with_config(p.settings()?)
         .with_previous(prev.as_ref());
-    // On restart the previous flags already include MCP startup arguments.
-    if restart && policy == OpenPolicy::McpExplicit && base.flags.ends_with(&opts.launch.flags) {
-        base.flags
-            .truncate(base.flags.len() - opts.launch.flags.len());
-    }
-    let resolved = base.with_args(opts);
+    let resolved = match policy {
+        OpenPolicy::McpExplicit(defaults) if restart => {
+            let mut r = base.with_args(opts);
+            r.network |= defaults.network;
+            r
+        }
+        OpenPolicy::McpExplicit(defaults) => base.with_launch(defaults).with_args(opts),
+        _ => base.with_args(opts),
+    };
     if running.is_some() && !restart {
         let old = p.launch()?;
+        let check_mode = !matches!(policy, OpenPolicy::McpExplicit(_))
+            || opts.launch.headless
+            || opts.launch.headed;
         ensure!(
-            resolved.headless == old.headless,
+            !check_mode || resolved.headless == old.headless,
             "{name} is already running {}",
             if old.headless {
                 "headless"

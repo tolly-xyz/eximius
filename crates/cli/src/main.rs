@@ -1,6 +1,7 @@
 mod address;
 mod args;
 mod launch;
+mod mcp;
 mod output;
 use anyhow::{Context, Result, bail, ensure};
 use args::{Browser, Cli, Dialog, Jobs, Local, Network};
@@ -74,12 +75,23 @@ fn type_text(target: Option<String>, options: args::TextInput) -> Result<TypeTex
     })
 }
 
+async fn wait_job(client: &zatypota_client::Client, id: &str) -> Result<Value> {
+    use futures_util::StreamExt;
+    let mut events = std::pin::pin!(client.follow_job(id).await?);
+    while let Some(event) = events.next().await {
+        let summary = event?["job"].take();
+        if serde_json::from_value::<JobState>(summary["state"].clone())?.terminal() {
+            return Ok(summary);
+        }
+    }
+    bail!("job follow ended before completion")
+}
+
 async fn jobs(
     client: &zatypota_client::Client,
     action: Option<Jobs>,
     timeout: Option<u64>,
 ) -> Result<()> {
-    use futures_util::StreamExt;
     let value = match action {
         None => serde_json::to_value(client.jobs().await?.into_inner())?,
         Some(Jobs::Show { id }) => serde_json::to_value(client.job(&id).await?.into_inner())?,
@@ -91,16 +103,7 @@ async fn jobs(
             return output::stream(client.follow_job(&id).await?, false).await;
         }
         Some(Jobs::Wait { id }) => {
-            let wait = async {
-                let mut events = std::pin::pin!(client.follow_job(&id).await?);
-                while let Some(event) = events.next().await {
-                    let summary = event?["job"].take();
-                    if serde_json::from_value::<JobState>(summary["state"].clone())?.terminal() {
-                        return Ok(summary);
-                    }
-                }
-                bail!("job follow ended before completion")
-            };
+            let wait = wait_job(client, &id);
             match timeout {
                 Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), wait)
                     .await
@@ -123,7 +126,7 @@ use launch::{OpenOutcome, OpenPolicy};
 async fn open(
     profile: &Profile,
     opts: &OpenOptions,
-    policy: OpenPolicy,
+    policy: OpenPolicy<'_>,
     tab: &mut String,
 ) -> Result<()> {
     let name = &profile.name;
@@ -170,7 +173,7 @@ async fn run() -> Result<()> {
     let chosen = cli.tab.or_else(|| env::var("ZATY_TAB").ok());
     let mut tab = chosen.clone().unwrap_or("current".into());
     ensure!(
-        tab == "current" || tab.parse::<u32>().is_ok(),
+        matches!(cli.command, Local::Mcp(_)) || tab == "current" || tab.parse::<u32>().is_ok(),
         "{tab} isn't a tab; see `zaty tabs`"
     );
     let command = match cli.command {
@@ -247,6 +250,7 @@ async fn run() -> Result<()> {
             return Ok(());
         }
         Local::Browser(command) => command,
+        Local::Mcp(options) => return mcp::serve(profile, options).await,
     };
 
     if let Browser::Run {
@@ -295,7 +299,9 @@ async fn run() -> Result<()> {
         let pin = explicit.then_some(tab.as_str());
         let fallback = (!explicit && chosen.is_some()).then_some(tab.as_str());
         if background {
-            let Value::Object(args) = args else { unreachable!() };
+            let Value::Object(args) = args else {
+                unreachable!()
+            };
             let job = JobSubmission::Plugin {
                 plugin,
                 action,

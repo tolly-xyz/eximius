@@ -65,6 +65,8 @@ zaty close
 
 `zaty --help` lists all commands.
 
+For agents with an MCP client, run [`zaty mcp`](docs/reference.md#mcp) over stdio.
+
 To teach an AI agent to use it, save the output of `zaty skill` as a skill:
 
 ```sh

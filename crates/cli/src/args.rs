@@ -30,6 +30,9 @@ pub enum Local {
     /// start a browser in the background; --network lets it record traffic, and --restart reopens a running one with its tabs
     #[command(override_usage = "zaty open [PROFILE] [URL] [-- BROWSER_FLAG...]")]
     Open(OpenOptions),
+    /// run an MCP server over stdio for this profile
+    #[command(override_usage = "zaty mcp [-- BROWSER_FLAG...]")]
+    Mcp(McpOptions),
     /// quit it
     #[command(override_usage = "zaty close [PROFILE]")]
     Close { name: Option<String> },
@@ -197,6 +200,15 @@ pub enum Browser {
     },
 }
 
+#[derive(Args)]
+pub struct McpOptions {
+    #[command(flatten)]
+    pub launch: LaunchOptions,
+    /// directory agents may upload files from (default: profile's uploads folder)
+    #[arg(long, value_name = "PATH")]
+    pub upload_dir: Option<PathBuf>,
+}
+
 #[derive(Args, Default)]
 pub struct OpenOptions {
     #[arg(num_args=0..=2)]
@@ -216,7 +228,7 @@ pub struct OpenOptions {
     pub restart: bool,
 }
 
-#[derive(Args, Default, Clone)]
+#[derive(Args, Default, Clone, PartialEq, Eq)]
 pub struct LaunchOptions {
     #[arg(last = true, allow_hyphen_values = true)]
     pub flags: Vec<String>,

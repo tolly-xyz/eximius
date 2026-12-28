@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, existsSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
 import { endianness, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -20,6 +20,10 @@ const hex = data => digest(data).toString("hex");
 async function peer() {
   const version = process.env.TEST_BROWSER_VERSION || "Chromium 140.0.0.0";
   if (cmd.includes("--version")) return console.log(version);
+  if (process.env.LAUNCH_COUNT) {
+    appendFileSync(process.env.LAUNCH_COUNT, "1");
+    if (existsSync(join(profile,"pause"))) await new Promise(done => setTimeout(done,300));
+  }
   const launch = read(join(profile, "launch.json"));
   const { path, allowed_origins } = read(join(launch.user_data_dir, host));
   assert.ok(path.endsWith("/zaty-server"));
@@ -98,10 +102,30 @@ async function peer() {
           synced = true;
         }
       } else {
+        if (msg.cancel) continue;
         const reply = value => send({id:msg.id, status:200, type:"application/json", body:JSON.stringify(value)});
         const tab = {id:4, title:synced ? "synced" : "ready", url:"about:blank", current:false};
         const blank = {id:5, title:"blank", url:"about:blank", current:true};
         switch (msg.command.op) {
+          case "wait":
+            // Keep this request pending until the client cancels.
+            writeFileSync(join(profile,"waiting"),"");
+            break;
+          case "type":
+            assert.equal(msg.command.args.text, "-");
+            reply(tab);
+            break;
+          case "upload":
+            assert.equal(readFileSync(msg.command.args.files[0],"utf8"), "safe");
+            reply(tab);
+            break;
+          case "run":
+            assert.equal(msg.command.args.args.key, "-");
+            assert.equal(msg.command.args.tab, undefined);
+            if (msg.command.args.name === "stream")
+              send({id:msg.id,status:200,type:"application/x-ndjson",body:'{"value":42}\n'});
+            else reply(msg.command.args.args.key);
+            break;
           case "tabs":
             reply(current ? [tab, blank] : [tab]);
             break;

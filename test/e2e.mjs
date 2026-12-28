@@ -1,6 +1,7 @@
 // Drives a real browser with zaty. Needs a build (or $ZATY), Chromium (or
 // $BROWSER) and, unless HEADLESS is set, a display or xvfb-run. Given a regular
 // expression, it only runs the tests whose names match.
+import { connect as connectMcp } from "./mcp.mjs";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -214,6 +215,37 @@ async function withPlugin(source, test) {
 }
 
 const tests = {
+  async "MCP drives Chromium over stdio"() {
+    profile("agent", {port:await freePort()});
+    const { request, call, end } = connectMcp(zatyPath, env, "-p", "agent");
+    try {
+      await request("initialize", {protocolVersion:"2025-06-18"});
+      assert.ok(!existsSync(join(data, "agent/launch.json")));
+      await call("navigate", {url:home});
+      const snapshot = (await call("snapshot")).text;
+      assert.match(snapshot, /Hello/);
+      await call("type", {target:"#name", text:"agent"});
+      await call("click", {target:"button"});
+      assert.equal(JSON.parse((await call("eval", {expression:"document.title"})).text), "clicked agent");
+      const image = await call("screenshot");
+      assert.equal(image.type, "image");
+      assert.equal(image.mimeType, "image/png");
+      assert.equal(Buffer.from(image.data,"base64").readUInt32BE(), 0x89504e47);
+      const target = "input[type=file]";
+      await call("upload", {target, files:["../launch.json"]}, true);
+      writeFileSync(join(data, "agent/uploads/sample.txt"), "sample");
+      await call("upload", {target, files:["sample.txt"]});
+      const id = (await call("eval", {expression:"6*7",background:true})).text;
+      const job = await call("jobs", {action:"wait",id,timeout:5000});
+      assert.equal(JSON.parse(job.text).state, "succeeded");
+      assert.equal((await call("jobs", {action:"result",id})).text, "42");
+      await call("close");
+    } finally {
+      await end();
+      await zaty("close", "agent").catch(() => {});
+    }
+  },
+
   async "background jobs survive disconnect, follow, cancel and page loss"() {
     const { id } = await ok("POST", "/tabs", { url: home });
     const tab = String(id);

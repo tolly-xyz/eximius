@@ -38,9 +38,11 @@ const env = {
 };
 const config = join(dir, "config/zatypota");
 const data = join(dir, "data/zatypota/profiles");
-const profile = (name, settings) =>
+const profile = (name, { port, headless: h = headless, browser = process.env.BROWSER, sites } = {}) =>
   writeFileSync(join(config, `profiles/${name}.json`), JSON.stringify({
-    browser: process.env.BROWSER, flags: process.env.BROWSER_FLAGS?.split(" "), headless, ...settings,
+    browser: { executable: browser, flags: process.env.BROWSER_FLAGS?.split(" "), headless: h },
+    ...(port !== undefined && { server: { port } }),
+    ...(sites !== undefined && { extension: { sites } }),
   }));
 mkdirSync(join(config, "profiles"), { recursive: true });
 mkdirSync(join(config, "plugins"));

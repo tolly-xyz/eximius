@@ -70,36 +70,6 @@ pub struct Launch {
     pub sites: Vec<String>,
 }
 
-pub fn parse_config(bytes: &[u8]) -> Result<Config> {
-    use serde_json::{Value, json};
-    let mut v: Value = serde_json::from_slice(bytes)?;
-    let v = v.as_object_mut().context("expected a profile object")?;
-    if v.get("browser").is_some_and(Value::is_string) {
-        let executable = v.remove("browser");
-        v.insert("browser".into(), json!({"executable":executable}));
-    }
-    for (field, section) in [
-        ("flags", "browser"),
-        ("user_data_dir", "browser"),
-        ("headless", "browser"),
-        ("sites", "extension"),
-        ("port", "server"),
-    ] {
-        if let Some(val) = v.remove(field) {
-            let object = v
-                .entry(section)
-                .or_insert(json!({}))
-                .as_object_mut()
-                .context("expected a section")?;
-            ensure!(
-                object.insert(field.to_string(), val).is_none(),
-                "duplicate setting {field}"
-            );
-        }
-    }
-    Ok(serde_json::from_value(Value::Object(std::mem::take(v)))?)
-}
-
 pub fn atomic(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     tmp.write_all(bytes.as_ref())?;
@@ -156,7 +126,7 @@ impl Profile {
         if !self.config.try_exists()? {
             return Ok(Config::default());
         }
-        parse_config(&fs::read(&self.config)?)
+        serde_json::from_slice(&fs::read(&self.config)?)
             .with_context(|| format!("invalid config {}", self.config.display()))
     }
 
@@ -173,15 +143,15 @@ impl Profile {
 
 #[test]
 fn profile_formats() {
-    let c = parse_config(
-        br#"{"browser":"chrome","flags":["--test"],"port":4312,"sites":["localhost"]}"#,
+    let config: Config = serde_json::from_slice(
+        br#"{"browser":{"executable":"chrome","flags":["--test"]},"server":{"port":4312},"extension":{"sites":["localhost"]}}"#,
     )
     .unwrap();
-    let d=parse_config(br#"{"browser":{"executable":"chrome","flags":["--test"]},"server":{"port":4312},"extension":{"sites":["localhost"]}}"#).unwrap();
-    assert_eq!(
-        serde_json::to_value(c).unwrap(),
-        serde_json::to_value(d).unwrap()
-    );
-    assert!(parse_config(br#"{"port":3,"server":{"port":4}}"#).is_err());
-    assert!(parse_config(br#"{"extension":{"site":[]}}"#).is_err());
+    assert_eq!(config.browser.executable.as_deref(), Some("chrome"));
+    assert_eq!(config.browser.flags, ["--test"]);
+    assert_eq!(config.server.port, Some(4312));
+    assert_eq!(config.extension.sites, ["localhost"]);
+    assert!(serde_json::from_slice::<Config>(br#"{"port":3}"#).is_err());
+    assert!(serde_json::from_slice::<Config>(br#"{"browser":"chrome"}"#).is_err());
+    assert!(serde_json::from_slice::<Config>(br#"{"extension":{"site":[]}}"#).is_err());
 }

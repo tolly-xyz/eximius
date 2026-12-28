@@ -1,24 +1,41 @@
 name: check
-on: [pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - run: npm ci
       - run: cargo fmt --all --check
       - run: npm run codegen && git diff --exit-code
       - run: npm run check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: npx --yes playwright@1.56.1 install --with-deps chromium --no-shell
       - name: Test Chromium with the native host
         run: |
           export BROWSER="$(find "$HOME/.cache/ms-playwright" -type f -name chrome -print -quit)"
           test -x "$BROWSER"
+          "$BROWSER" --version
+          export ZATY="$PWD/target/debug/zaty"
+          HEADLESS=1 npm run test:e2e
+      - name: Test Google Chrome with the native host
+        run: |
+          export BROWSER="$(command -v google-chrome-stable || command -v google-chrome)"
+          test -x "$BROWSER"
+          "$BROWSER" --version
           export ZATY="$PWD/target/debug/zaty"
           HEADLESS=1 npm run test:e2e

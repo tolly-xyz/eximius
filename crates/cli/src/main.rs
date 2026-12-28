@@ -8,7 +8,7 @@ use clap::FromArgMatches;
 use serde_json::Value;
 use std::{
     env, fs,
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     num::NonZeroU64,
     os::unix::process::CommandExt,
 };
@@ -117,6 +117,43 @@ async fn jobs(
     output::line(value.to_string().as_bytes())
 }
 
+use args::{LaunchOptions, OpenOptions};
+use launch::{OpenOutcome, OpenPolicy};
+
+async fn open(
+    profile: &Profile,
+    opts: &OpenOptions,
+    policy: OpenPolicy,
+    tab: &mut String,
+) -> Result<()> {
+    let name = &profile.name;
+    let mut confirm = |used: usize| {
+        let what = format!(
+            "{name} is open, but it has to restart to record traffic. Its {used} tab{} will open again, but unsaved changes may be lost.",
+            if used == 1 { "" } else { "s" }
+        );
+        ensure!(
+            io::stdin().is_terminal(),
+            "{what} `zaty open {name} --network --restart` does it."
+        );
+        eprint!("{what}\nRestart it now? [y/N] ");
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
+    };
+    match launch::open(profile, opts, policy, tab, Some(&mut confirm)).await? {
+        OpenOutcome::AlreadyRunning if policy == OpenPolicy::Explicit => {
+            let _ = writeln!(io::stdout(), "{name} is already running");
+        }
+        OpenOutcome::Opened if policy == OpenPolicy::AutoCli => eprintln!("opened {name}"),
+        OpenOutcome::Restarted {
+            tabs_reopened: true,
+        } => eprintln!("restarted {name}; its tabs have new numbers"),
+        _ => {}
+    }
+    Ok(())
+}
+
 async fn run() -> Result<()> {
     let mut app = args::command();
     let cli = Cli::from_arg_matches_mut(&mut app.get_matches_mut())?;
@@ -145,12 +182,12 @@ async fn run() -> Result<()> {
                     types: options.types.take(),
                 };
                 zatypota_common::validate_filter(&filter)?;
-                options.network = true;
+                options.launch.network = true;
                 Some(filter)
             } else {
                 None
             };
-            launch::open(&profile, Some(&options), &mut tab).await?;
+            open(&profile, &options, OpenPolicy::Explicit, &mut tab).await?;
             let info = writeln!(
                 io::stdout(),
                 "url: http://127.0.0.1:{}\nlog: {}",
@@ -217,7 +254,19 @@ async fn run() -> Result<()> {
         Browser::Network(Network::Start(_) | Network::Follow(_))
     );
     if recording {
-        launch::open(&profile, None, &mut tab).await?;
+        open(
+            &profile,
+            &OpenOptions {
+                launch: LaunchOptions {
+                    network: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            OpenPolicy::AutoCli,
+            &mut tab,
+        )
+        .await?;
     }
     if let Browser::Run { plugin, action, .. } = &command {
         let list = plugins::all(&profile.plugins)?;

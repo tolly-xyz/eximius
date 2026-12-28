@@ -201,14 +201,8 @@ pub enum Browser {
 pub struct OpenOptions {
     #[arg(num_args=0..=2)]
     pub targets: Vec<String>,
-    #[arg(last = true, allow_hyphen_values = true)]
-    pub flags: Vec<String>,
-    #[arg(long, conflicts_with = "headed")]
-    pub headless: bool,
-    #[arg(long)]
-    pub headed: bool,
-    #[arg(long)]
-    pub network: bool,
+    #[command(flatten)]
+    pub launch: LaunchOptions,
     /// Record traffic in the new tab from its first request (implies --network)
     #[arg(long)]
     pub capture: bool,
@@ -220,6 +214,18 @@ pub struct OpenOptions {
     pub types: Option<Vec<String>>,
     #[arg(long)]
     pub restart: bool,
+}
+
+#[derive(Args, Default, Clone)]
+pub struct LaunchOptions {
+    #[arg(last = true, allow_hyphen_values = true)]
+    pub flags: Vec<String>,
+    #[arg(long, conflicts_with = "headed")]
+    pub headless: bool,
+    #[arg(long)]
+    pub headed: bool,
+    #[arg(long)]
+    pub network: bool,
     #[arg(long)]
     pub port: Option<u16>,
     #[arg(long)]

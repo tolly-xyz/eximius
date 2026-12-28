@@ -47,6 +47,8 @@ jobs:
           HEADLESS=1 npm run test:e2e
       - name: Test Google Chrome with the native host
         run: |
+          curl -fsSLo /tmp/google-chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+          sudo apt-get install -y -qq /tmp/google-chrome.deb
           export BROWSER="$(command -v google-chrome-stable || command -v google-chrome)"
           test -x "$BROWSER"
           "$BROWSER" --version

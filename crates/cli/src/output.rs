@@ -223,7 +223,7 @@ pub fn network(value: Value, id: Option<u32>, after: Option<u32>) -> Result<()> 
 }
 
 /// When stdout is piped to head, even a silent action should be cancelled.
-async fn reader_closed() {
+pub async fn reader_closed() {
     use std::os::fd::AsFd;
     use tokio::io::{Interest, unix::AsyncFd};
 

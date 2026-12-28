@@ -41,6 +41,56 @@ sign-in is kept for later runs of the same profile, including headless ones.
 Text on a page may try to give an agent instructions, and this browser may be signed
 in to your accounts. Set `extension.sites` in the profile to limit where an agent can go.
 
+## MCP
+
+`zaty mcp` serves one profile over stdio. For example, add this to an MCP
+host that uses `mcpServers` and has `zaty` on its PATH.
+
+```json
+{
+  "mcpServers": {
+    "browser": {
+      "command": "zaty",
+      "args": ["-p", "agent", "mcp", "--headless"]
+    }
+  }
+}
+```
+
+The profile defaults to `ZATY_PROFILE` or `default`. The server uses the
+[profile settings](#profiles) and accepts the same launch overrides as
+`zaty open` (`--browser`, `--port`, `--user-data-dir`, `--headless`,
+`--headed`, `--network` and browser flags after `--`). The host controls
+the executable, port, data directory and flags. Use a dedicated profile.
+For sign-in, use a headed window and enter credentials yourself.
+
+- `tabs`, `navigate`, `snapshot`, `text`, `screenshot`, `wait` and `run_plugin`
+  start the browser on demand. `open` and `navigate` accept explicit HTTP(S)
+  URLs and `about:blank`. This guard applies to those arguments only.
+  Scripts, links and plugins can still navigate. Treat page content as untrusted.
+- Use `snapshot` for fresh refs like `e12`, then `click`, `hover`, `type`,
+  `press`, `select`, `scroll` or `upload`. Use `dialog` for prompts and
+  `use_tab` or `close_tab` to manage tabs. Screenshots are inline images.
+  Text results over 512 KiB include a truncation notice.
+- `upload` resolves files relative to `<profile>/uploads` in the profile data
+  directory, created on demand with mode `0700`. To share a different directory,
+  pass `--upload-dir DIR` to `zaty mcp`. Only regular files inside that directory
+  are accepted, including when using absolute paths or following symlinks.
+- `plugins` lists local actions without launching a browser. `eval` and
+  `run_plugin` support `background: true` and return a job ID for `jobs`.
+  Use the CLI for streaming generators. A dash in text or arguments is literal.
+- `network` with `action: "start"` enables recording at launch. If a running
+  browser lacks recording permission, check with the user before calling
+  `open` with `network: true` and `restart: true`. Unsaved changes can be
+  lost and tab numbers change. Simultaneous requests to the same URL in
+  different tabs can cause incorrect attribution.
+
+Cancellation is best effort. It stops waiting for a reply, but actions may
+already have taken effect. Browser launches, restarts and shutdowns finish
+independently. Cancelling a job wait leaves the job running. Use `jobs` with
+`action: "cancel"` to stop the job. Disconnecting leaves the browser running.
+Use `close` to quit it.
+
 ## Addresses
 
 `zaty goto` and `zaty open` accept an absolute URL or a host with an optional port
@@ -52,6 +102,10 @@ A single word after `open` names a profile. Use `zaty open http://localhost`
 to open the local server without specifying a port.
 
 ## Profiles
+
+`zaty goto`, `zaty run PLUGIN ACTION`, `zaty network start` and
+`zaty network follow` start a stopped profile on demand. Listing plugins
+and inspecting browser state never start a browser.
 
 Each profile has its own browser data, port and token, so several can run at once.
 Name one with `zaty open work`, then `-p work` or `ZATY_PROFILE=work`. Without a

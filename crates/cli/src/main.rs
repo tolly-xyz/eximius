@@ -1,6 +1,7 @@
 mod address;
 mod args;
 mod launch;
+mod mcp;
 mod output;
 use anyhow::{Context, Result, bail, ensure};
 use args::{Browser, Cli, Dialog, Jobs, Local, Network};
@@ -8,7 +9,7 @@ use clap::FromArgMatches;
 use serde_json::Value;
 use std::{
     env, fs,
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     num::NonZeroU64,
     os::unix::process::CommandExt,
 };
@@ -74,12 +75,23 @@ fn type_text(target: Option<String>, options: args::TextInput) -> Result<TypeTex
     })
 }
 
+async fn wait_job(client: &zatypota_client::Client, id: &str) -> Result<Value> {
+    use futures_util::StreamExt;
+    let mut events = std::pin::pin!(client.follow_job(id).await?);
+    while let Some(event) = events.next().await {
+        let summary = event?["job"].take();
+        if serde_json::from_value::<JobState>(summary["state"].clone())?.terminal() {
+            return Ok(summary);
+        }
+    }
+    bail!("job follow ended before completion")
+}
+
 async fn jobs(
     client: &zatypota_client::Client,
     action: Option<Jobs>,
     timeout: Option<u64>,
 ) -> Result<()> {
-    use futures_util::StreamExt;
     let value = match action {
         None => serde_json::to_value(client.jobs().await?.into_inner())?,
         Some(Jobs::Show { id }) => serde_json::to_value(client.job(&id).await?.into_inner())?,
@@ -91,16 +103,7 @@ async fn jobs(
             return output::stream(client.follow_job(&id).await?, false).await;
         }
         Some(Jobs::Wait { id }) => {
-            let wait = async {
-                let mut events = std::pin::pin!(client.follow_job(&id).await?);
-                while let Some(event) = events.next().await {
-                    let summary = event?["job"].take();
-                    if serde_json::from_value::<JobState>(summary["state"].clone())?.terminal() {
-                        return Ok(summary);
-                    }
-                }
-                bail!("job follow ended before completion")
-            };
+            let wait = wait_job(client, &id);
             match timeout {
                 Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), wait)
                     .await
@@ -115,6 +118,43 @@ async fn jobs(
         }
     };
     output::line(value.to_string().as_bytes())
+}
+
+use args::{LaunchOptions, OpenOptions};
+use launch::{OpenOutcome, OpenPolicy};
+
+async fn open(
+    profile: &Profile,
+    opts: &OpenOptions,
+    policy: OpenPolicy<'_>,
+    tab: &mut String,
+) -> Result<()> {
+    let name = &profile.name;
+    let mut confirm = |used: usize| {
+        let what = format!(
+            "{name} is open, but it has to restart to record traffic. Its {used} tab{} will open again, but unsaved changes may be lost.",
+            if used == 1 { "" } else { "s" }
+        );
+        ensure!(
+            io::stdin().is_terminal(),
+            "{what} `zaty open {name} --network --restart` does it."
+        );
+        eprint!("{what}\nRestart it now? [y/N] ");
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
+    };
+    match launch::open(profile, opts, policy, tab, Some(&mut confirm)).await? {
+        OpenOutcome::AlreadyRunning if policy == OpenPolicy::Explicit => {
+            let _ = writeln!(io::stdout(), "{name} is already running");
+        }
+        OpenOutcome::Opened if policy == OpenPolicy::AutoCli => eprintln!("opened {name}"),
+        OpenOutcome::Restarted {
+            tabs_reopened: true,
+        } => eprintln!("restarted {name}; its tabs have new numbers"),
+        _ => {}
+    }
+    Ok(())
 }
 
 async fn run() -> Result<()> {
@@ -133,7 +173,7 @@ async fn run() -> Result<()> {
     let chosen = cli.tab.or_else(|| env::var("ZATY_TAB").ok());
     let mut tab = chosen.clone().unwrap_or("current".into());
     ensure!(
-        tab == "current" || tab.parse::<u32>().is_ok(),
+        matches!(cli.command, Local::Mcp(_)) || tab == "current" || tab.parse::<u32>().is_ok(),
         "{tab} isn't a tab; see `zaty tabs`"
     );
     let command = match cli.command {
@@ -145,12 +185,12 @@ async fn run() -> Result<()> {
                     types: options.types.take(),
                 };
                 zatypota_common::validate_filter(&filter)?;
-                options.network = true;
+                options.launch.network = true;
                 Some(filter)
             } else {
                 None
             };
-            launch::open(&profile, Some(&options), &mut tab).await?;
+            open(&profile, &options, OpenPolicy::Explicit, &mut tab).await?;
             let info = writeln!(
                 io::stdout(),
                 "url: http://127.0.0.1:{}\nlog: {}",
@@ -210,30 +250,123 @@ async fn run() -> Result<()> {
             return Ok(());
         }
         Local::Browser(command) => command,
+        Local::Mcp(options) => return mcp::serve(profile, options).await,
     };
 
+    if let Browser::Run {
+        plugin,
+        action,
+        args: pairs,
+        background,
+    } = command
+    {
+        let list = plugins::all(&profile.plugins)?;
+        let (Some(plugin), Some(action)) = (plugin.as_ref(), action) else {
+            return output::describe(&profile, &list, plugin.as_deref());
+        };
+        let plugin = plugin.clone();
+        ensure!(
+            plugins::valid(&plugin) && plugins::valid(&action),
+            "invalid plugin or action"
+        );
+        let entry = list
+            .iter()
+            .find(|v| v.name == plugin)
+            .with_context(|| plugins::missing(&profile.plugins, &list, &plugin))?;
+        let spec = plugins::action(entry, &action)?;
+        let mut args = serde_json::Map::new();
+        let mut read = false;
+        for pair in pairs {
+            let (key, value) = pair
+                .split_once('=')
+                .with_context(|| format!("{pair} should be NAME=VALUE"))?;
+            if value == "-" {
+                ensure!(!read, "only one argument can come from stdin");
+                read = true;
+            }
+            args.insert(key.into(), Value::String(input(value)?));
+        }
+        let args = Value::Object(args);
+        plugins::check(&plugin, spec, &args)?;
+        open(
+            &profile,
+            &OpenOptions::default(),
+            OpenPolicy::AutoCli,
+            &mut tab,
+        )
+        .await?;
+        let client = launch::client(&profile)?;
+        let pin = explicit.then_some(tab.as_str());
+        let fallback = (!explicit && chosen.is_some()).then_some(tab.as_str());
+        if background {
+            let Value::Object(args) = args else {
+                unreachable!()
+            };
+            let job = JobSubmission::Plugin {
+                plugin,
+                action,
+                args,
+                tab: pin.map(String::from),
+                current: fallback.map(String::from),
+            };
+            writeln!(
+                io::stdout(),
+                "{}",
+                client.submit_job(timeout, &job).await?.id
+            )?;
+            return Ok(());
+        }
+        let stream = client
+            .plugin_stream(
+                &plugin,
+                &action,
+                &args,
+                pin,
+                fallback,
+                timeout.map(NonZeroU64::get),
+            )
+            .await?;
+        return output::stream(stream, true).await;
+    }
+
+    let mut command = command;
     let recording = matches!(
         command,
         Browser::Network(Network::Start(_) | Network::Follow(_))
     );
-    if recording {
-        launch::open(&profile, None, &mut tab).await?;
-    }
-    if let Browser::Run { plugin, action, .. } = &command {
-        let list = plugins::all(&profile.plugins)?;
-        let (Some(name), Some(action)) = (plugin, action) else {
-            return output::describe(&profile, &list, plugin.as_deref());
-        };
-        if let Some(plugin) = list.iter().find(|v| v.name == *name) {
-            plugins::action(plugin, action)?;
+    match &mut command {
+        Browser::Goto { url, .. } => {
+            *url = address::parse(url)?;
+            open(
+                &profile,
+                &OpenOptions::default(),
+                OpenPolicy::AutoCli,
+                &mut tab,
+            )
+            .await?;
         }
+        Browser::Network(Network::Start(filter) | Network::Follow(filter)) => {
+            zatypota_common::validate_filter(&filter.clone().into())?;
+            open(
+                &profile,
+                &OpenOptions {
+                    launch: LaunchOptions {
+                        network: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                OpenPolicy::AutoCli,
+                &mut tab,
+            )
+            .await?;
+        }
+        _ => ensure_running(&profile).await?,
     }
-    ensure_running(&profile).await?;
     let client = launch::client(&profile)?;
     let current = &tab;
     let result = match command {
         Browser::Goto { url, new } => {
-            let url = address::parse(&url)?;
             if !new && (chosen.is_some() || client.tabs(timeout).await?.iter().any(|t| t.current)) {
                 client
                     .navigate(
@@ -485,59 +618,7 @@ async fn run() -> Result<()> {
             }
             return Ok(());
         }
-        Browser::Run {
-            plugin,
-            action,
-            args: pairs,
-            background,
-        } => {
-            let plugin = plugin.context("missing plugin")?;
-            let action = action.context("missing action")?;
-            ensure!(
-                plugins::valid(&plugin) && plugins::valid(&action),
-                "invalid plugin or action"
-            );
-            let mut args = serde_json::Map::new();
-            let mut read = false;
-            for pair in pairs {
-                let (key, value) = pair
-                    .split_once('=')
-                    .with_context(|| format!("{pair} should be NAME=VALUE"))?;
-                if value == "-" {
-                    ensure!(!read, "only one argument can come from stdin");
-                    read = true;
-                }
-                args.insert(key.into(), Value::String(input(value)?));
-            }
-            let pin = explicit.then_some(tab.as_str());
-            let fallback = (!explicit && chosen.is_some()).then_some(tab.as_str());
-            if background {
-                let job = JobSubmission::Plugin {
-                    plugin,
-                    action,
-                    args,
-                    tab: pin.map(String::from),
-                    current: fallback.map(String::from),
-                };
-                writeln!(
-                    io::stdout(),
-                    "{}",
-                    client.submit_job(timeout, &job).await?.id
-                )?;
-                return Ok(());
-            }
-            let stream = client
-                .plugin_stream(
-                    &plugin,
-                    &action,
-                    &Value::Object(args),
-                    pin,
-                    fallback,
-                    timeout.map(NonZeroU64::get),
-                )
-                .await?;
-            return output::stream(stream, true).await;
-        }
+        Browser::Run { .. } => unreachable!(),
         Browser::Call {
             method,
             mut path,

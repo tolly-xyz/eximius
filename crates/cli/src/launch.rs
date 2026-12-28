@@ -1,4 +1,4 @@
-use crate::args::OpenOptions;
+use crate::args::{LaunchOptions, OpenOptions};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde_json::{Value, json};
@@ -7,7 +7,6 @@ use std::{
     collections::BTreeSet,
     env,
     fs::{self, File},
-    io::{self, IsTerminal, Write},
     net::TcpListener,
     os::unix::{fs::DirBuilderExt, net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
@@ -262,7 +261,32 @@ fn browser_running(dir: &Path) -> bool {
         .is_ok()
 }
 
+static LIFECYCLE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+async fn acquire(path: PathBuf) -> Result<File> {
+    let file = File::create(&path)?;
+    let end = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => {
+                ensure!(
+                    tokio::time::Instant::now() < end,
+                    "timed out locking {}",
+                    path.display()
+                );
+                sleep(POLL).await;
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
 pub async fn close(p: &Profile) -> Result<()> {
+    let _guard = LIFECYCLE.lock().await;
+    ensure!(p.dir.exists(), "{} isn't running", p.name);
+    let _lock = acquire(p.dir.join("launch.lock")).await?;
+    close_locked(p).await
+}
+async fn close_locked(p: &Profile) -> Result<()> {
     let s = status(p)
         .await
         .with_context(|| format!("{} isn't running", p.name))?;
@@ -411,7 +435,7 @@ pub fn profiles() -> Result<BTreeSet<String>> {
     Ok(names)
 }
 
-fn port(p: &Profile, explicit: Option<u16>) -> Result<u16> {
+async fn port(p: &Profile, explicit: Option<u16>) -> Result<u16> {
     if let Some(port) = explicit {
         ensure!(port != 0, "invalid port");
         return Ok(port);
@@ -420,8 +444,7 @@ fn port(p: &Profile, explicit: Option<u16>) -> Result<u16> {
         return Ok(42069);
     }
     let path = p.dir.join("port");
-    let lock = File::create(p.dir.parent().unwrap().parent().unwrap().join("ports.lock"))?;
-    lock.lock()?;
+    let _lock = acquire(p.dir.parent().unwrap().parent().unwrap().join("ports.lock")).await?;
     if path.try_exists()? {
         return Ok(fs::read_to_string(path)?.trim().parse()?);
     }
@@ -455,7 +478,7 @@ fn prepare_pipe(p: &Profile) -> Result<File> {
     Ok(File::options().read(true).write(true).open(pipe)?)
 }
 
-async fn start(p: &Profile, l: &Launch, restore: bool) -> Result<()> {
+async fn start(p: &Profile, l: &Launch, restore: bool, explicit_headed: bool) -> Result<()> {
     ensure!(
         !browser_running(&l.user_data_dir),
         "a browser is already using {}",
@@ -466,6 +489,12 @@ async fn start(p: &Profile, l: &Launch, restore: bool) -> Result<()> {
         "port {} is already in use",
         l.port
     );
+    if !explicit_headed && missing_display(l.headless) {
+        bail!(
+            "no DISPLAY or WAYLAND_DISPLAY is set, so {0} can't open a window; start it with `zaty open {0} --headless` (or set browser.headless in its profile config), or pass --headed to try anyway",
+            p.name
+        );
+    }
     let info = browser_info(&l.browser)?;
     let prof_dir = profile_dir(&l.flags)?;
     let (_, ext_id) = extension_key_and_id(p)?;
@@ -535,6 +564,9 @@ async fn start(p: &Profile, l: &Launch, restore: bool) -> Result<()> {
         .spawn()?;
     for _ in 0..600 {
         if status(p).await.is_some() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
             return Ok(());
         }
         if let Ok(reason) = fs::read_to_string(p.dir.join("failure")) {
@@ -562,47 +594,134 @@ async fn start(p: &Profile, l: &Launch, restore: bool) -> Result<()> {
     bail!("the extension didn't connect; see `zaty logs {}`", p.name)
 }
 
-pub async fn open(p: &Profile, opts: Option<&OpenOptions>, tab: &mut String) -> Result<()> {
+#[derive(Default)]
+struct ResolvedOpen {
+    browser: Option<String>,
+    user_data_dir: Option<PathBuf>,
+    port: Option<u16>,
+    headless: bool,
+    explicit_headed: bool,
+    network: bool,
+    flags: Vec<String>,
+    sites: Vec<String>,
+}
+impl ResolvedOpen {
+    fn with_config(mut self, c: Config) -> Self {
+        self.browser = c.browser.executable;
+        self.user_data_dir = c.browser.user_data_dir;
+        self.port = c.server.port;
+        self.headless = c.browser.headless;
+        self.network = c.network;
+        self.flags = c.browser.flags;
+        self.sites = c.extension.sites;
+        self
+    }
+    fn with_previous(mut self, prev: Option<&Launch>) -> Self {
+        if let Some(l) = prev {
+            // Recording permission must be granted again on restart.
+            self.browser = Some(l.browser.clone());
+            self.user_data_dir = Some(l.user_data_dir.clone());
+            self.port = Some(l.port);
+            self.headless = l.headless;
+            self.flags.clone_from(&l.flags);
+        }
+        self
+    }
+    fn with_launch(mut self, a: &LaunchOptions) -> Self {
+        self.browser = a.browser.clone().or(self.browser);
+        self.user_data_dir = a.user_data_dir.clone().or(self.user_data_dir);
+        self.port = a.port.or(self.port);
+        self.headless = a.headless || (!a.headed && self.headless);
+        self.explicit_headed = a.headed;
+        self.network |= a.network;
+        self.flags.extend_from_slice(&a.flags);
+        self
+    }
+    fn with_args(self, opts: &OpenOptions) -> Self {
+        self.with_launch(&opts.launch)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OpenPolicy<'a> {
+    Explicit,
+    AutoCli,
+    McpAuto,
+    McpExplicit(&'a LaunchOptions),
+}
+pub enum OpenOutcome {
+    Opened,
+    AlreadyRunning,
+    Restarted { tabs_reopened: bool },
+}
+
+fn has_display(x: Option<&std::ffi::OsStr>, wayland: Option<&std::ffi::OsStr>) -> bool {
+    [x, wayland].into_iter().flatten().any(|v| !v.is_empty())
+}
+fn missing_display(headless: bool) -> bool {
+    cfg!(target_os = "linux")
+        && !headless
+        && !has_display(
+            env::var_os("DISPLAY").as_deref(),
+            env::var_os("WAYLAND_DISPLAY").as_deref(),
+        )
+}
+
+pub async fn open(
+    p: &Profile,
+    opts: &OpenOptions,
+    policy: OpenPolicy<'_>,
+    tab: &mut String,
+    confirm: Option<&mut (dyn FnMut(usize) -> Result<bool> + Send)>,
+) -> Result<OpenOutcome> {
+    let _guard = LIFECYCLE.lock().await;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&p.dir)?;
-    let lock = File::create(p.dir.join("launch.lock"))?;
-    lock.lock()?;
+    let _lock = acquire(p.dir.join("launch.lock")).await?;
     for key in ["token", "extension-secret"] {
         let path = p.dir.join(key);
         if !path.try_exists()? {
             atomic(&path, random()?)?;
         }
     }
-    let implicit = opts.is_none();
-    let defaults = OpenOptions::default();
-    let opts = opts.unwrap_or(&defaults);
     let name = &p.name;
     let running = status(p).await;
-    let network = implicit || opts.network;
-    let restart = running
+    let upgrade = running
         .as_ref()
-        .is_some_and(|s| opts.restart || (network && !s.network));
-    if implicit && running.is_some() && !restart {
-        return Ok(());
+        .is_some_and(|s| opts.launch.network && !s.network);
+    if running.is_some()
+        && (policy == OpenPolicy::McpAuto || (policy == OpenPolicy::AutoCli && !upgrade))
+    {
+        return Ok(OpenOutcome::AlreadyRunning);
     }
-    let mut c = p.settings()?;
-    if restart {
-        let prev = p.launch()?;
-        c.browser = Browser {
-            executable: Some(prev.browser),
-            headless: prev.headless,
-            user_data_dir: Some(prev.user_data_dir),
-            flags: prev.flags,
-        };
-        c.server.port = Some(prev.port)
+    if matches!(policy, OpenPolicy::McpExplicit(_)) && upgrade && !opts.restart {
+        bail!(
+            "{name} is running without network recording. Check with the user if tabs are open, then pass restart: true with network: true"
+        );
     }
-    let headless = opts.headless || (!opts.headed && c.browser.headless);
+    let restart = running.is_some() && (opts.restart || upgrade);
+    let prev = restart.then(|| p.launch()).transpose()?;
+    let base = ResolvedOpen::default()
+        .with_config(p.settings()?)
+        .with_previous(prev.as_ref());
+    let resolved = match policy {
+        OpenPolicy::McpExplicit(defaults) if restart => {
+            let mut r = base.with_args(opts);
+            r.network |= defaults.network;
+            r
+        }
+        OpenPolicy::McpExplicit(defaults) => base.with_launch(defaults).with_args(opts),
+        _ => base.with_args(opts),
+    };
     if running.is_some() && !restart {
         let old = p.launch()?;
+        let check_mode = !matches!(policy, OpenPolicy::McpExplicit(_))
+            || opts.launch.headless
+            || opts.launch.headed;
         ensure!(
-            headless == old.headless,
+            !check_mode || resolved.headless == old.headless,
             "{name} is already running {}",
             if old.headless {
                 "headless"
@@ -610,54 +729,32 @@ pub async fn open(p: &Profile, opts: Option<&OpenOptions>, tab: &mut String) -> 
                 "with a window"
             }
         );
-        // The caller may still have a URL to open if stdout was closed.
-        let _ = writeln!(io::stdout(), "{name} is already running");
-        return Ok(());
+        return Ok(OpenOutcome::AlreadyRunning);
     }
-    let mut user = opts
+    let mut user = resolved
         .user_data_dir
-        .clone()
-        .or(c.browser.user_data_dir)
         .unwrap_or_else(|| p.dir.join("browser"));
     if let Ok(rest) = user.strip_prefix("~") {
         user = PathBuf::from(env::var("HOME")?).join(rest)
     }
     fs::create_dir_all(&user)?;
-    let mut flags = c.browser.flags;
-    flags.extend_from_slice(&opts.flags);
     let l = Launch {
         user_data_dir: user.canonicalize()?,
-        port: port(p, opts.port.or(c.server.port))?,
-        browser: opts
+        port: port(p, resolved.port).await?,
+        browser: resolved
             .browser
-            .clone()
-            .or(c.browser.executable)
             .or_else(browser)
             .context("couldn't find Chromium; pass --browser")?,
         plugins: p.plugins.clone(),
-        flags,
-        headless,
-        network: network || c.network,
-        sites: c.extension.sites,
+        flags: resolved.flags,
+        headless: resolved.headless,
+        network: resolved.network,
+        sites: resolved.sites,
     };
-    if !restart {
-        start(p, &l, false).await?;
-        if implicit {
-            eprintln!("opened {name}")
-        }
-        return Ok(());
-    }
-    // Check restart prerequisites before closing the old browser.
-    if cfg!(target_os = "linux")
-        && !l.headless
-        && env::var_os("DISPLAY").is_none()
-        && env::var_os("WAYLAND_DISPLAY").is_none()
-    {
-        bail!(
-            "{name} has to restart for this, but its window can't be opened from here; run this on its desktop"
-        )
-    }
-    let old = p.launch()?;
+    let Some(old) = prev else {
+        start(p, &l, false, resolved.explicit_headed).await?;
+        return Ok(OpenOutcome::Opened);
+    };
     if old.port != l.port {
         TcpListener::bind(("127.0.0.1", l.port))
             .with_context(|| format!("port {} is already in use", l.port))?;
@@ -669,6 +766,10 @@ pub async fn open(p: &Profile, opts: Option<&OpenOptions>, tab: &mut String) -> 
             l.user_data_dir.display()
         );
     }
+    ensure!(
+        !missing_display(l.headless),
+        "{name} has to restart for this, but its window can't be opened from here; run this on its desktop"
+    );
     env::current_exe()?
         .with_file_name("zaty-server")
         .canonicalize()
@@ -688,19 +789,8 @@ pub async fn open(p: &Profile, opts: Option<&OpenOptions>, tab: &mut String) -> 
         })
         .count();
     if used > 0 && !opts.restart {
-        let what = format!(
-            "{name} is open, but it has to restart to record traffic. Its {used} tab{} will open again, but unsaved changes may be lost.",
-            if used == 1 { "" } else { "s" }
-        );
         ensure!(
-            io::stdin().is_terminal(),
-            "{what} `zaty open {name} --network --restart` does it."
-        );
-        eprint!("{what}\nRestart it now? [y/N] ");
-        let mut answer = String::new();
-        io::stdin().read_line(&mut answer)?;
-        ensure!(
-            matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"),
+            confirm.context("restart requires confirmation")?(used)?,
             "left it as it is"
         );
     }
@@ -710,8 +800,8 @@ pub async fn open(p: &Profile, opts: Option<&OpenOptions>, tab: &mut String) -> 
     if used > 0 {
         sleep(Duration::from_secs(3)).await
     }
-    close(p).await?;
-    start(p, &l, used > 0).await?;
+    close_locked(p).await?;
+    start(p, &l, used > 0, false).await?;
     if used > 0 {
         let cli = client(p)?;
         let mut after = cli.tabs(None).await?.into_inner();
@@ -731,14 +821,55 @@ pub async fn open(p: &Profile, opts: Option<&OpenOptions>, tab: &mut String) -> 
                 *tab = id
             }
         }
-        eprintln!("restarted {name}; its tabs have new numbers");
     }
-    Ok(())
+    Ok(OpenOutcome::Restarted {
+        tabs_reopened: used > 0,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn displays() {
+        assert!(!has_display(None, Some("".as_ref())));
+        assert!(has_display(None, Some("wayland-0".as_ref())));
+        assert!(has_display(Some(":0".as_ref()), None));
+    }
+
+    #[test]
+    fn layers() {
+        let mut c = Config::default();
+        c.browser.flags.push("config".into());
+        c.extension.sites.push("example.org".into());
+        let base = ResolvedOpen::default().with_config(c);
+        assert!(!base.network && !base.headless && !base.explicit_headed);
+        assert_eq!(base.flags, ["config"]);
+        let old = Launch {
+            browser: "old".into(),
+            user_data_dir: "dir".into(),
+            port: 42,
+            headless: true,
+            network: true,
+            flags: vec!["config".into(), "old".into()],
+            plugins: PathBuf::new(),
+            sites: vec![],
+        };
+        let base = base.with_previous(Some(&old));
+        assert!(base.headless && !base.network);
+        assert_eq!(base.port, Some(42));
+        let mut opts = OpenOptions::default();
+        opts.launch.headed = true;
+        opts.launch.port = Some(43);
+        opts.launch.network = true;
+        opts.launch.flags.push("new".into());
+        let r = base.with_args(&opts);
+        assert!(r.network && !r.headless && r.explicit_headed);
+        assert_eq!(r.port, Some(43));
+        assert_eq!(r.flags, ["config", "old", "new"]);
+        assert_eq!(r.sites, ["example.org"]);
+    }
 
     #[test]
     fn classifies_browser_versions() {

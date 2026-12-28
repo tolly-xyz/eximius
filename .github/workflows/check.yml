@@ -51,4 +51,4 @@ jobs:
           test -x "$BROWSER"
           "$BROWSER" --version
           export ZATY="$PWD/target/debug/zaty"
-          HEADLESS=1 npm run test:e2e
+          BROWSER_FLAGS=--password-store=basic HEADLESS=1 npm run test:e2e

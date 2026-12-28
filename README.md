@@ -33,14 +33,14 @@ It runs on Linux. It should also run on macOS, but that hasn't been tested.
 With Nix, on Linux. This includes Chromium:
 
 ```sh
-nix profile add git+ssh://git@github.com/tolly-xyz/eximius
+nix profile add github:tolly-xyz/zatypota
 ```
 
 To build from source, install Chromium, stable Rust, Node.js 24 and npm.
 
 ```sh
-git clone git@github.com:tolly-xyz/eximius.git
-cd eximius
+git clone https://github.com/tolly-xyz/zatypota.git
+cd zatypota
 npm ci
 npm run build
 install -Dm755 -t ~/.local/bin target/release/zaty target/release/zaty-server

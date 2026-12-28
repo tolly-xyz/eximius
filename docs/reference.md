@@ -407,7 +407,8 @@ What can still give you away:
 - **Behavior.** Clicks are in the exact center of the element and typing is instant. Servers also see
   how often you act, and when.
 - **The browser.** Chromium names itself in its brand list, and is rarer than Chrome.
-  `--user-agent` doesn't change that list, so the two would disagree.
+  `--user-agent` doesn't change that list, so the two would disagree. On Linux, you can
+  use branded [Google Chrome](#google-chrome) on a dedicated profile to avoid this.
 - **Headless graphics**, which may differ from those of a normal window.
 - **Opening it with `--network`.** The extension then watches responses like an ad blocker
   does, and requests take a detour. In about 1 of 50 cases, that changes the order of two

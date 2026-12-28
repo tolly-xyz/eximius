@@ -48,8 +48,8 @@ rustPlatform.buildRustPackage {
   '';
 
   meta = {
-    description = "Drive Chromium from the command line or HTTP";
-    homepage = "https://github.com/tolly-xyz/eximius";
+    description = "Drive a real Chromium or Chrome browser from the command line, MCP, or HTTP";
+    homepage = "https://github.com/tolly-xyz/zatypota";
     license = lib.licenses.mit;
     mainProgram = "zaty";
     platforms = lib.platforms.linux;

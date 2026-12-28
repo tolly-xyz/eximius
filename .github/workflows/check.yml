@@ -27,6 +27,7 @@ jobs:
       - run: npx --yes playwright@1.56.1 install --with-deps chromium --no-shell
       - name: Test Chromium with the native host
         run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           export BROWSER="$(find "$HOME/.cache/ms-playwright" -type f -name chrome -print -quit)"
           test -x "$BROWSER"
           "$BROWSER" --version

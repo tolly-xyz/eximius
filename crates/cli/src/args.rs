@@ -308,7 +308,7 @@ pub enum Network {
     Follow(Capture),
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 pub struct Capture {
     url_part: Option<String>,
     #[arg(long = "type", value_delimiter = ',')]

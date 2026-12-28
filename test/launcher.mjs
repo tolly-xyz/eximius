@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { existsSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
 import { endianness, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -167,6 +167,15 @@ async function test() {
   const dir = join(env.XDG_DATA_HOME,"zatypota/profiles/fixture");
   const manifest = () => read(join(dir,"extension/manifest.json"));
   try {
+    for (const args of [["goto","/bad"],["run","nope","foo"],["network","start","--type","bogus"],["tabs"],["snapshot"]]) {
+      await assert.rejects(run(...args));
+      assert.ok(!existsSync(join(dir,"launch.json")));
+    }
+    for (const prefix of [[], ["-p","fixture"]]) {
+      assert.match((await run(...prefix,"goto","about:blank")).stderr,/opened fixture/);
+      assert.equal(read(join(dir,"launch.json")).network,false);
+      await run("close");
+    }
     await run("open","--","--extra");
     const first = manifest();
     const token = readFileSync(join(dir,"token"),"utf8");
@@ -209,7 +218,7 @@ async function test() {
 
     console.log("ok    profile, manifest, restart, identity, NetLog sync and EOF, capture tab selection, Chrome registration");
   } catch (e) {
-    console.error(readFileSync(join(dir,"log"),"utf8"));
+    if (existsSync(join(dir,"log"))) console.error(readFileSync(join(dir,"log"),"utf8"));
     throw e;
   } finally {
     await run("close").catch(() => {});
